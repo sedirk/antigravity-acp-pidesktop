@@ -1,5 +1,13 @@
 # 变更记录
 
+## 2.4.2
+
+- **长任务多轮压缩防复读、结构感知摘要裁剪与客观动态预算态势（无硬门限强制收敛）**：
+  - **双层防跨压缩重复回答用户中途追问（`SUMMARY_GUARDRAIL` + `extractAssistantLeadReply` + `flatten`）**：压缩总结护栏明确要求将已答复的用户轮中疑问归入 `Done` 并注明「已答复用户」而非留在 `Next Steps`；主对话重建时自动检测被 24KB 近期工具滑窗挤出的本轮开局助手答复并显式保留摘录，同时在纯摘要续推且含历史提问脉络时附防重复作答提醒；
+  - **结构感知 `<summary>` 分级裁剪（`clipCompactionSummary` / `compactSummaryDoneBlocks`）**：当超长多轮摘要超出预算时，优先淘汰 `<read-files>`、将 `<modified-files>` 收敛至最近 12 项并折叠中间历史 `Done` 条目（保留首 2 项与末 4 项），严保 `Goal`、`Constraints`、`In Progress`、`Key Decisions` 与 `Next Steps` 不被传统中段截断抹除；
+  - **`TodoWrite` 持久化锚点与防退回第一步 / 防零结项改写漂移（`advanceTurnTodoState` + `session-store.js` + `parkToolCall`）**：实时拦截并持久化当前用户轮次内的 `TodoWrite` 初始主线（`baseline`）与最新快照（`latest`），自动过滤报错调用与已完结前序轮次旧快照，并在压缩旁路与续接提示中同步真实完成进度、连续跨压缩零结项停滞提醒及零进度反复改写漂移对照；
+  - **客观动态预算遥测与校准水位隔离（`formatCompactionCheckpoint` + `computeHasInjectedCarryover`）**：不设硬门限或强制收敛，按需提供单轮压缩次数、话题累计压缩次数（`sessionCompactionCount`）、本轮已运行耗时（`turnStartedAt`）与待办完成增量，交由模型根据任务真实体量动态判断预算档位；无 `TodoWrite` 且前 1~2 次短时常规压缩仍保持 100% 静默，一旦注入检查点遥测即同步隔离宿主 `ContextEstimateCalibration` 水位校准。
+
 ## 2.4.1
 
 - **彻底消除压缩总结旁路与主对话轮的 `400 CONTEXT_BUDGET_EXCEEDED` 硬门限报错**：

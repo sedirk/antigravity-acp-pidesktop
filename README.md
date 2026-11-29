@@ -18,7 +18,7 @@
 
 ---
 
-**2.4.1（默认运行时 `agy-acp-server 1.5.2`）：** 彻底消除压缩总结旁路与主对话轮次的 `400 CONTEXT_BUDGET_EXCEEDED` 硬报错（过滤异步 `Task` / `TaskWait` 非终态轮询回执、将全量重放安全上限提升至 `240K` 字符 / `384KB` UTF-8 并支持长报告首尾保留与多级自适应收敛、重构 `flattenSummarization` 与纯文本摘要护栏及临时会话自愈重试）；隔离压缩总结旁路与跨压缩代际携带历史（Carryover）对宿主 `ContextEstimateCalibration` 的校准污染；解耦压缩摘要续接（常规压缩 100% 静默续接，仅单轮连续 `>= 3` 次压缩附纯客观防重复全读提示）；并在配置面板「模型与思考」中新增对齐 PI-Desktop 子智能体面板交互的**压缩总结旁路请求（模型 + 推理强度）**双列可搜索配置器（默认均保持「与会话一致」），Agent 扩展入口切换至 `agent/budget-status-241.mjs`。见[工具栏读数](docs/CONTEXT-METER.md)，`/acp-context` 仍可使用；若在 **PI-Desktop `v0.23.0`** 上希望启用原生底栏单圆环合一及 Sidecar OOM 防卡死增强，可使用 Release 附带的[可选一键宿主补丁](#4-可选pi-desktop-v0230-原生单圆环一键补丁)。
+**2.4.2（默认运行时 `agy-acp-server 1.5.2`）：** 针对超长重构与数十轮连续上下文压缩场景，新增双层防重复回答轮中旧追问机制、结构感知 `<summary>` 分级裁剪（优先淘汰 `<read-files>` 与折叠早期 `Done` 历史，严保 `In Progress` / `Key Decisions` / `Next Steps` 锚点不丢失）、`TodoWrite` 跨压缩真实进度锚定（防退回第一步与零结项反复改写漂移），以及无硬门限的客观动态预算遥测（压缩轮次 / 话题累计次数 / 本轮耗时 / 待办增量，由模型自主评估预算档位，同时完整保持常规短时压缩静默续接与宿主校准水位隔离）；延续 `2.4.1` 零 `CONTEXT_BUDGET_EXCEEDED` 硬报错与压缩总结旁路模型/推理强度双列选择器。见[工具栏读数](docs/CONTEXT-METER.md)，`/acp-context` 仍可使用；若在 **PI-Desktop `v0.23.0`** 上希望启用原生底栏单圆环合一及 Sidecar OOM 防卡死增强，可使用 Release 附带的[可选一键宿主补丁](#4-可选pi-desktop-v0230-原生单圆环一键补丁)。
 
 ## 📑 目录
 
@@ -104,7 +104,7 @@ flowchart TD
 
 ### 1. 安装插件
 
-1. 前往 [Releases 发布页面](https://github.com/sedirk/antigravity-acp-pidesktop/releases) 下载最新版本的 `.piplug` 安装包（如 `local.antigravity-acp-2.4.1.piplug`）。
+1. 前往 [Releases 发布页面](https://github.com/sedirk/antigravity-acp-pidesktop/releases) 下载最新版本的 `.piplug` 安装包（如 `local.antigravity-acp-2.4.2.piplug`）。
 2. 在 **PI-Desktop** 中打开 **设置** → **插件**。
 3. 点击右上角 **从本地安装**，选择刚下载的 `.piplug` 文件。
 4. 安装完成后，插件后台将自动初始化并在默认端口 `41910` 启动网关服务。
@@ -143,7 +143,7 @@ flowchart TD
 插件默认**无需任何宿主补丁即可完整运行**（通过输入框工具栏独立胶囊展示预算与上游水位，详见[工具栏读数](docs/CONTEXT-METER.md)）。由于向 PI-Desktop 上游提交的两项最小扩展能力 PR（`#2451` 进程内 `contextRequestId` 请求配对与 `autoCompactAt` 压缩线只读暴露、`#2452` `ctx.ui.setProviderContext` 分子联动校准）尚未合入官方主线，[v2.4.1 Release](https://github.com/sedirk/antigravity-acp-pidesktop/releases/tag/v2.4.1) 额外提供了面向官方 **Windows 版 PI-Desktop `v0.23.0`** 的一键补丁包 **`local-host-patch-0.23.0.zip`**（同时附带完整源码审阅补丁 `pi-desktop-v0.23.0-native-context-minimal.patch`）：
 
 - **补丁效果**：
-  - **原生单圆环合一**：`Antigravity ACP v2.4.1` 自动检测宿主 `ctx.ui.setProviderContext` 接口，将长工具链期间的上游实测水位经分子联动校准直接写入宿主原生底栏圆环，并自动收起右侧重复胶囊；
+  - **原生单圆环合一**：`Antigravity ACP v2.4.1+` 自动检测宿主 `ctx.ui.setProviderContext` 接口，将长工具链期间的上游实测水位经分子联动校准直接写入宿主原生底栏圆环，并自动收起右侧重复胶囊；
   - **Sidecar 异常退出收敛与堆上限提升**：移植上游 `cb51c4f66` 异常退出状态收敛（当 `agent-sidecar` 发生 OOM 或崩溃时完整结算流式气泡、工具卡片、RACP 轮次与扩展请求，杜绝计时器无限走字卡死），并将 Sidecar V8 堆内存上限由默认 `2048 MB` 提升至 **`4096 MB`**（对齐 Electron 指针压缩 4GB 上限）。
 - **安全与最小影响**：仅校准输入框显示的分子 `budget.tokens` 与圆环百分比，**绝不修改**分母 `budget.hardLimit`、外发 HTTP 请求或 Token 计费账本（内置会话/模型隔离、失败回滚、压缩检查点隔离及 85% 原始文本安全下限）；不使用本插件的其他模型服务体验与官方原版 `v0.23.0` 一致。
 
@@ -159,7 +159,7 @@ flowchart TD
      ```powershell
      powershell -ExecutionPolicy Bypass -File .\install-patch.ps1 -InstallDir "D:\你的路径\PI-Desktop"
      ```
-4. **插件联动**：若当前电脑已安装 `Antigravity ACP v2.4.0+`，重启后自动启用原生单圆环（强烈建议同步升级至 `v2.4.1`；若仍为 `v2.3.9` 也会自动同步兼容桥接脚本）；若在另一台新电脑上首次部署，补丁包内的 `plugin\local.antigravity-acp-2.4.1.piplug` 可直接在「设置 → 插件 → 从本地安装」导入（开启 `agent.extension` 与 `renderer.extension` 权限）。
+4. **插件联动**：若当前电脑已安装 `Antigravity ACP v2.4.0+`，重启后自动启用原生单圆环（强烈建议同步升级至最新 `v2.4.2`；若仍为 `v2.3.9` 也会自动同步兼容桥接脚本）；若在另一台新电脑上首次部署，可直接导入最新 `.piplug` 安装包（或补丁包附带的 `plugin\local.antigravity-acp-2.4.1.piplug`）并开启 `agent.extension` 与 `renderer.extension` 权限。
 
 #### 环境预检与一键无损回滚
 

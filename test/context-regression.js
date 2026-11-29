@@ -1056,6 +1056,362 @@ test('v2.4.1 compactionModel/compactionEffort config validation, routing, fallba
   }
 });
 
+test('v2.4.2 anti-repeat-answer, structure-aware summary clipping, TodoWrite stagnation/rewrite detection, and active-turn boundary', () => {
+  const {
+    clipText, clipCompactionSummary, extractActiveTurnTodoSnapshots,
+    advanceTurnTodoState, formatCompactionCheckpoint,
+  } = require('../lib/context.js');
+
+  // 1a. Opening assistant answer evicted from 24KB trailing window is retained explicitly to prevent repeat answers
+  const heavySteps = [];
+  for (let i = 1; i <= 26; i++) {
+    heavySteps.push(
+      { type: 'function_call', call_id: `step-${i}`, name: 'Edit', arguments: JSON.stringify({ path: `src/mod-${i}.ts`, ops: `PUT 1.=1:\n+// ${'X'.repeat(420)}` }) },
+      { type: 'function_call_output', call_id: `step-${i}`, output: `Edited src/mod-${i}.ts successfully\n${'Y'.repeat(900)}` },
+    );
+  }
+  const midQuestion = '为什么把默认上下文改成 256K？顺便继续重构其余 26 个模块';
+  const openingAnswer = 'OPENING_ANSWER_242：因为官方 1.5.2 运行时实测窗口已对齐 256K，我现在继续批量重构其余模块。';
+  const evictedMsgs = normalizeMessages({
+    input: [
+      { role: 'system', content: 'SYS_242' },
+      user(checkpoint('## Goal\nLong refactor')),
+      user(midQuestion),
+      assistant(openingAnswer),
+      ...heavySteps,
+    ],
+  }, { responses: true });
+  const evictedFlat = flatten(evictedMsgs, { compactionRound: 1 });
+  assert.ok(evictedFlat.includes('[本轮开局助手已给出的答复摘录（早于下方近期工具窗口，请勿向用户重复回答同一问题）]'), 'evicted lead reply banner must be injected');
+  assert.ok(evictedFlat.includes('OPENING_ANSWER_242'), 'evicted opening answer text must survive');
+  assert.ok(evictedFlat.includes('请勿重复作答'), 'trailing tool banner must warn against repeating already-given answer');
+
+  // 1b. Non-evicted opening answer is not duplicated; summary-as-current with timeline warns against re-answering historical questions
+  const shortMsgs = normalizeMessages({
+    input: [
+      { role: 'system', content: 'SYS_242' },
+      user(midQuestion),
+      assistant(openingAnswer),
+      { type: 'function_call', call_id: 'step-short', name: 'Read', arguments: '{"path":"src/a.ts"}' },
+      { type: 'function_call_output', call_id: 'step-short', output: 'line 1' },
+    ],
+  }, { responses: true });
+  const shortFlat = flatten(shortMsgs);
+  assert.ok(!shortFlat.includes('[本轮开局助手已给出的答复摘录'), 'non-evicted opening answer must not be duplicated');
+
+  const summaryCurrentFlat = flatten(
+    [{ role: 'system', content: 'SYS_242' }, user(checkpoint('## Goal\nKeep refactoring'))],
+    { persistedTimeline: ['第一轮提问', '中途追问：为什么不用硬门限？'], compactionRound: 2 },
+  );
+  assert.ok(summaryCurrentFlat.includes('凡已在前序步骤或历史摘要中答复过的旧问题，请勿在续跑时重复回答'), 'post-compaction continuation with historical timeline must forbid re-answering prior questions');
+
+  // 2. Structure-aware <summary> clipping preserves Goal, Constraints, In Progress, Key Decisions, and Next Steps under 28K/34KB pressure
+  const doneItems = Array.from({ length: 30 }, (_, i) => `- [x] DONE_ITEM_${String(i + 1).padStart(2, '0')}: completed module migration batch ${i + 1} (${'detail '.repeat(170)})`).join('\n');
+  const readFiles = Array.from({ length: 450 }, (_, i) => `D:/tools/antigravity-acp/src/module-${i}/index.ts`).join('\n');
+  const modFiles = Array.from({ length: 30 }, (_, i) => `D:/tools/antigravity-acp/src/changed-${String(i + 1).padStart(2, '0')}.ts`).join('\n');
+  const bloatedSummary = checkpoint([
+    '## Goal',
+    'GOAL_242_SURVIVES: Complete 40-module refactor without losing mid-way anchor.',
+    '',
+    '## Constraints & Preferences',
+    'CONSTRAINT_NO_FORCED_CONVERGENCE: Never hard-stop; expose objective telemetry only.',
+    '',
+    '## Progress',
+    '### Done',
+    doneItems,
+    '',
+    '### In Progress',
+    '- [ ] IN_PROGRESS_STEP_19_SURVIVES: Refactoring router session handoff in lib/server.js:1900',
+    '',
+    '## Key Decisions',
+    '- DECISION_DYNAMIC_BUDGET_SURVIVES: Let model dynamically judge budget from objective round/time/todo delta.',
+    '',
+    '## Next Steps',
+    '1. NEXT_STEP_EXACT_ANCHOR_SURVIVES: Finish lib/server.js:1975 and run test/context-regression.js.',
+    '',
+    '<read-files>',
+    readFiles,
+    '</read-files>',
+    '',
+    '<modified-files>',
+    modFiles,
+    '</modified-files>',
+  ].join('\n'));
+  assert.ok(Buffer.byteLength(bloatedSummary, 'utf8') > 38000, 'fixture must exceed 34KB summary budget');
+  const legacyClipped = clipText(bloatedSummary, 28000, 34000);
+  assert.ok(!legacyClipped.includes('IN_PROGRESS_STEP_19_SURVIVES') || !legacyClipped.includes('DECISION_DYNAMIC_BUDGET_SURVIVES'), 'sanity check: naive middle-cut loses mid-summary anchors');
+
+  const structuredClipped = clipCompactionSummary(bloatedSummary, 28000, 34000, ['D:/tools/antigravity-acp']);
+  assert.ok(structuredClipped.length <= 28000 && Buffer.byteLength(structuredClipped, 'utf8') <= 34000, 'clipCompactionSummary must fit char and UTF-8 byte caps');
+  assert.ok(structuredClipped.includes('[读取文件清单因摘要预算收紧已省略]'), '<read-files> must be evicted first');
+  assert.ok(structuredClipped.includes('changed-30.ts') && !structuredClipped.includes('changed-01.ts'), '<modified-files> must keep latest 12 entries');
+  assert.ok(structuredClipped.includes('中间已完成历史事项已折叠') && structuredClipped.includes('DONE_ITEM_01') && structuredClipped.includes('DONE_ITEM_30'), 'Done items must fold middle history while keeping head and tail');
+  assert.ok(structuredClipped.includes('GOAL_242_SURVIVES'));
+  assert.ok(structuredClipped.includes('CONSTRAINT_NO_FORCED_CONVERGENCE'));
+  assert.ok(structuredClipped.includes('IN_PROGRESS_STEP_19_SURVIVES'), 'In Progress must survive compaction clipping');
+  assert.ok(structuredClipped.includes('DECISION_DYNAMIC_BUDGET_SURVIVES'), 'Key Decisions must survive compaction clipping');
+  assert.ok(structuredClipped.includes('NEXT_STEP_EXACT_ANCHOR_SURVIVES'), 'Next Steps must survive compaction clipping');
+
+  // 3. TodoWrite state machine: stagnation, zero-progress rewrites, baseline divergence, completion recovery, and errored-call filtering
+  const todoMsgs = normalizeMessages({
+    input: [
+      user('Refactor 3 modules'),
+      { type: 'function_call', call_id: 'todo-1', name: 'pi-bridge_TodoWrite', arguments: JSON.stringify({ todos: [
+        { id: 'm1', content: 'Migrate module A', status: 'in_progress' },
+        { id: 'm2', content: 'Migrate module B', status: 'pending' },
+        { id: 'm3', content: 'Run full test suite', status: 'pending' },
+      ] }) },
+      { type: 'function_call_output', call_id: 'todo-1', output: 'Checklist updated: 0/3 completed' },
+      { type: 'function_call', call_id: 'todo-bad', name: 'pi-bridge_TodoWrite', arguments: JSON.stringify({ todos: [
+        { id: 'm1', content: 'CORRUPTED_BY_ERROR', status: 'completed' },
+      ] }) },
+      { type: 'function_call_output', call_id: 'todo-bad', output: 'Error: Validation error in TodoWrite' },
+    ],
+  }, { responses: true });
+  const snaps1 = extractActiveTurnTodoSnapshots(todoMsgs);
+  assert.equal(snaps1.length, 1, 'errored TodoWrite call must be ignored');
+  let state = advanceTurnTodoState(null, snaps1, { resetTurn: true, compactionAdvanced: true });
+  assert.equal(state.latest.completed, 0);
+  assert.equal(state.latest.total, 3);
+
+  // Silent when no TodoWrite & round < 3 & elapsed < 3m; active on round 1 when TodoWrite exists
+  assert.equal(formatCompactionCheckpoint({ compactionRound: 1, sessionCompactionCount: 1, turnStartedAt: 1000, now: 30000, todoState: null }), '');
+  const cpRound1WithTodo = formatCompactionCheckpoint({ compactionRound: 1, sessionCompactionCount: 4, turnStartedAt: 1000, now: 185000, todoState: state });
+  assert.ok(cpRound1WithTodo.includes('本轮用户请求内已触发第 1 次上下文压缩（本话题累计第 4 次）'));
+  assert.ok(cpRound1WithTodo.includes('本轮已持续运行 3 分钟'));
+  assert.ok(cpRound1WithTodo.includes('已完成 0/3 项 · 当前焦点：「Migrate module A」'));
+  assert.ok(cpRound1WithTodo.includes('[本轮待办快照锚点'));
+  assert.ok(cpRound1WithTodo.includes('动态预算自评与调档：网关不设固定压缩次数上限'));
+
+  // Two rewrites without closing any item + second compaction without progress -> surfaces stagnation, drift, and baseline anchor
+  const rewrite1 = extractActiveTurnTodoSnapshots(normalizeMessages({ input: [
+    { type: 'function_call', call_id: 'todo-2', name: 'TodoWrite', arguments: JSON.stringify({ todos: [
+      { id: 'sub1', content: 'Investigate edge case X', status: 'in_progress' },
+      { id: 'sub2', content: 'Investigate edge case Y', status: 'pending' },
+    ] }) },
+    { type: 'function_call_output', call_id: 'todo-2', output: 'ok' },
+  ] }, { responses: true }));
+  const rewrite2 = extractActiveTurnTodoSnapshots(normalizeMessages({ input: [
+    { type: 'function_call', call_id: 'todo-3', name: 'TodoWrite', arguments: JSON.stringify({ todos: [
+      { id: 'sub3', content: 'Re-plan micro-benchmark', status: 'in_progress' },
+      { id: 'sub4', content: 'Polish comments', status: 'pending' },
+    ] }) },
+    { type: 'function_call_output', call_id: 'todo-3', output: 'ok' },
+  ] }, { responses: true }));
+  state = advanceTurnTodoState(state, [...rewrite1, ...rewrite2], { compactionAdvanced: true });
+  assert.equal(state.rewriteWithoutProgressCount, 2);
+  assert.equal(state.stalledCompactionsOnSameItem, 1);
+  const cpStalled = formatCompactionCheckpoint({ compactionRound: 2, sessionCompactionCount: 5, turnStartedAt: 1000, now: 601000, todoState: state });
+  assert.ok(cpStalled.includes('停滞提醒：当前待办已连续跨越 1 次压缩未新增结项'));
+  assert.ok(cpStalled.includes('漂移提醒：待办清单已连续改写 2 次而完成数未增加'));
+  assert.ok(cpStalled.includes('初始主线阶段对照：1. Migrate module A | 2. Migrate module B | 3. Run full test suite'));
+
+  // Closing an item clears stagnation and rewrite counters
+  const progressSnap = extractActiveTurnTodoSnapshots(normalizeMessages({ input: [
+    { type: 'function_call', call_id: 'todo-4', name: 'TodoWrite', arguments: JSON.stringify({ todos: [
+      { id: 'm1', content: 'Migrate module A', status: 'completed' },
+      { id: 'm2', content: 'Migrate module B', status: 'in_progress' },
+      { id: 'm3', content: 'Run full test suite', status: 'pending' },
+    ] }) },
+    { type: 'function_call_output', call_id: 'todo-4', output: 'ok' },
+  ] }, { responses: true }));
+  state = advanceTurnTodoState(state, progressSnap, { compactionAdvanced: true });
+  assert.equal(state.rewriteWithoutProgressCount, 0);
+  assert.equal(state.stalledCompactionsOnSameItem, 0);
+  assert.equal(state.lastCompactionCompletedDelta, 1);
+  const cpRecovered = formatCompactionCheckpoint({ compactionRound: 3, sessionCompactionCount: 6, turnStartedAt: 1000, now: 901000, todoState: state });
+  assert.ok(cpRecovered.includes('已完成 1/3 项（距上次压缩新增完成 +1 项） · 当前焦点：「Migrate module B」'));
+  assert.ok(!cpRecovered.includes('停滞提醒') && !cpRecovered.includes('漂移提醒'));
+
+  // 4. Active-turn boundary: completed Turn 1 TodoWrite never leaks into Turn 2 active snapshots or flattenSummarization
+  const turn2AfterTurn1Done = normalizeMessages({
+    input: [
+      user(checkpoint('## Goal\nTurn 1 summary')),
+      user('Turn 1 goal'),
+      { type: 'function_call', call_id: 't1-todo', name: 'TodoWrite', arguments: JSON.stringify({ todos: [{ content: 'TURN1_STALE_TODO', status: 'completed' }] }) },
+      { type: 'function_call_output', call_id: 't1-todo', output: 'ok' },
+      assistant('Turn 1 all done!'),
+      user('Turn 2 brand new question without TodoWrite'),
+    ],
+  }, { responses: true });
+  assert.deepEqual(extractActiveTurnTodoSnapshots(turn2AfterTurn1Done), [], 'completed Turn 1 TodoWrite after summary must not leak into Turn 2');
+
+  const sumTurn2 = flattenSummarization([
+    { role: 'system', content: 'Summarize.' },
+    user(`<conversation>\n[User]: Turn 1 goal\n[Assistant tool calls]: TodoWrite(todos=[{"content":"TURN1_STALE_PACKED_TODO","status":"completed"}])\n[Tool result]: ok\n[Assistant]: Turn 1 finished.\n[User]: Turn 2 fresh goal\n[Assistant thinking]: analyzing\n[Assistant tool calls]: Read(path="a.js")\n[Tool result]: content\n</conversation>\n\nUpdate the summary based on the new messages.`),
+  ]);
+  assert.ok(sumTurn2.includes('已答复用户'), 'SUMMARY_GUARDRAIL must instruct marking answered mid-turn questions as Done');
+  assert.ok(!sumTurn2.includes('TURN1_STALE_PACKED_TODO') || !sumTurn2.includes('=== 当前任务待办真实快照'), 'completed Turn 1 TodoWrite inside packed <conversation> must not inject active todo anchor into Turn 2');
+});
+
+test('v2.4.2 HTTP bridged TodoWrite persistence, cumulative sessionCompactionCount, restart survival, and calibration isolation', async () => {
+  const { createGateway } = require('../lib/server.js');
+  const net = require('node:net');
+  const dir = fs.mkdtempSync(path.join(process.env.PI_SCRATCH_DIR || os.tmpdir(), 'v242-http-'));
+  let serial = 0;
+  let bridgeUrl = '';
+  let stepAction = 'todo-init';
+  let gateway = null;
+  let port = 0;
+  const prompts = [];
+  const cfg = {
+    bind: '127.0.0.1',
+    port: 0,
+    defaultModel: 'gemini-4-neon',
+    toolPolicy: 'all',
+    bridgeTools: true,
+    promptTimeoutMs: 4000,
+    promptIdleTimeoutMs: 4000,
+    maxSessions: 10,
+    source: path.join(dir, 'config.json'),
+  };
+  const acp = {
+    policyBySession: new Map(),
+    start: async () => {},
+    discover: async () => {},
+    cwdFor: async () => dir,
+    resolveModel: (x) => x,
+    status: () => ({ ready: true }),
+    notify: () => {},
+    request: async (method, p) => {
+      if (method === 'session/load' || method === 'session/resume') {
+        throw new Error('force clean replay on reload');
+      }
+      if (method === 'session/new') {
+        bridgeUrl = p.mcpServers && p.mcpServers[0] ? p.mcpServers[0].url : '';
+        return { sessionId: `v242-sid-${++serial}` };
+      }
+      if (method === 'session/prompt') {
+        prompts.push(p.prompt.map((item) => item.text || '').join('\n'));
+        const emit = (update) => acp.onNotification({ method: 'session/update', params: { sessionId: p.sessionId, update } });
+        emit({ sessionUpdate: 'usage_update', used: 51200, size: 256000 });
+        if (stepAction === 'todo-init' && bridgeUrl) {
+          await fetch(bridgeUrl, {
+            method: 'POST',
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({
+              jsonrpc: '2.0',
+              id: serial,
+              method: 'tools/call',
+              params: {
+                name: 'TodoWrite',
+                arguments: {
+                  todos: [
+                    { id: 'p1', content: 'Wire context.js helpers', status: 'in_progress' },
+                    { id: 'p2', content: 'Persist session-store state', status: 'pending' },
+                  ],
+                },
+              },
+            }),
+          }).then((r) => r.text());
+        } else if (stepAction === 'park-read' && bridgeUrl) {
+          await fetch(bridgeUrl, {
+            method: 'POST',
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({
+              jsonrpc: '2.0',
+              id: serial,
+              method: 'tools/call',
+              params: { name: 'Read', arguments: { path: 'lib/context.js' } },
+            }),
+          }).then((r) => r.text());
+        }
+        emit({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'turn-242-ack' } });
+        return { stopReason: 'end_turn', usage: { inputTokens: 51200, outputTokens: 180, totalTokens: 51380 } };
+      }
+      return {};
+    },
+  };
+  const tools = [
+    {
+      type: 'function',
+      name: 'TodoWrite',
+      parameters: {
+        type: 'object',
+        properties: { todos: { type: 'array', items: { type: 'object' } } },
+        required: ['todos'],
+      },
+    },
+    {
+      type: 'function',
+      name: 'Read',
+      parameters: { type: 'object', properties: { path: { type: 'string' } }, required: ['path'] },
+    },
+  ];
+  async function start() {
+    gateway = createGateway({ acp, limiter: { run: (f) => f(), stats: () => ({}) }, getConfig: () => cfg, log: () => {} });
+    const probe = net.createServer();
+    await new Promise((r) => probe.listen(0, '127.0.0.1', r));
+    port = probe.address().port;
+    await new Promise((r) => probe.close(r));
+    await gateway.listen([port]);
+  }
+  async function send(input) {
+    const r = await fetch(`http://127.0.0.1:${port}/v1/responses`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ model: 'gemini-4-neon', stream: true, prompt_cache_key: 'v242-topic', input, tools }),
+    });
+    const body = await r.text();
+    assert.equal(r.status, 200, body);
+    const events = body.split('\n\n').map((b) => /^data: (.+)$/m.exec(b)?.[1]).filter(Boolean).map((d) => JSON.parse(d));
+    const completed = events.find((e) => e.type === 'response.completed');
+    assert.ok(completed, body);
+    const fc = (completed.response.output || []).find((item) => item.type === 'function_call');
+    return {
+      callId: fc ? fc.call_id : '',
+      usage: completed.response.usage || {},
+      prompt: prompts[prompts.length - 1] || '',
+    };
+  }
+  try {
+    await start();
+    const sys = (s) => ({ role: 'system', content: s });
+    const goal1 = 'TURN1_242_GOAL: Implement v2.4.2 long-task anti-drift';
+
+    // 1. Start Turn 1: live bridged TodoWrite parks and persists turnTodoState immediately
+    stepAction = 'todo-init';
+    const leg1 = await send([sys('SYS_242'), user(goal1)]);
+    assert.ok(leg1.callId, 'TodoWrite parks on host bridge');
+
+    // 2. Mid-turn Compaction #1 right after TodoWrite -> round 1 injects TodoWrite anchor AND isolates calibration!
+    stepAction = 'park-read';
+    const c1 = await send([sys('SYS_242'), user(checkpoint('## Goal\nSUM_242_R1')), user(goal1)]);
+    assert.ok(c1.prompt.includes('[上下文检查点与动态预算态势（客观遥测）]'), 'round 1 with live TodoWrite must surface objective checkpoint');
+    assert.ok(c1.prompt.includes('已完成 0/2 项 · 当前焦点：「Wire context.js helpers」'), 'live bridged TodoWrite state must survive compaction');
+    assert.ok(c1.prompt.includes('[本轮待办快照锚点'), 'persisted TodoWrite snapshot block must be anchored');
+    assert.equal(c1.usage.usage_status, 'unavailable', 'injected checkpoint telemetry on round 1 must isolate usage calibration');
+    assert.equal(c1.usage.acp_context.used, 51200, 'live ACP context meter remains accurate');
+
+    // 3. Restart gateway -> reload persisted turnTodoState & sessionCompactionCount -> Compaction #2 surfaces stagnation reminder & completes Turn 1
+    await gateway.close();
+    gateway = null;
+    await start();
+    stepAction = 'finish';
+    const c2 = await send([sys('SYS_242'), user(checkpoint('## Goal\nSUM_242_R2')), user(goal1)]);
+    assert.ok(c2.prompt.includes('同一用户请求轮次内已连续触发第 2 次上下文压缩'), 'round 2 survives gateway restart');
+    assert.ok(c2.prompt.includes('停滞提醒：当前待办已连续跨越 1 次压缩未新增结项'), 'stagnation across compaction without TodoWrite completion is surfaced');
+    assert.equal(c2.callId, '', 'Turn 1 completes cleanly');
+
+    // 4. Turn 2 without TodoWrite -> resets turnTodoState & per-turn round, while preserving cumulative sessionCompactionCount
+    const goal2 = 'TURN2_242_GOAL: Package v2.4.2 cleanly';
+    stepAction = 'park-read';
+    const t2c1 = await send([sys('SYS_242'), user(checkpoint('## Goal\nSUM_242_T2_R1')), user(goal2)]);
+    assert.ok(!t2c1.prompt.includes('Wire context.js helpers') && !t2c1.prompt.includes('[本轮待办快照锚点'), 'Turn 1 TodoWrite state must reset cleanly on Turn 2');
+    assert.ok(!t2c1.prompt.includes('[上下文检查点与动态预算态势'), 'Turn 2 round 1 without TodoWrite stays silent');
+
+    const t2c2 = await send([sys('SYS_242'), user(checkpoint('## Goal\nSUM_242_T2_R2')), user(goal2)]);
+    assert.ok(!t2c2.prompt.includes('[上下文检查点与动态预算态势'), 'Turn 2 round 2 without TodoWrite stays silent');
+
+    stepAction = 'finish';
+    const t2c3 = await send([sys('SYS_242'), user(checkpoint('## Goal\nSUM_242_T2_R3')), user(goal2)]);
+    assert.ok(t2c3.prompt.includes('同一用户请求轮次内已连续触发第 3 次上下文压缩（本话题累计第 5 次）'), 'Turn 2 round 3 surfaces both per-turn round (3) and cumulative topic count (5)');
+  } finally {
+    if (gateway) await gateway.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 (async () => {
   let passed = 0;
   for (const { name, fn } of tests) {
