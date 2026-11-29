@@ -1,5 +1,12 @@
 # 变更记录
 
+## 2.4.3
+
+- **直接复用 PI-Desktop 宿主原生预算提醒与恢复机制（兼容 `v0.23.0` 与最新 `main`）**：
+  - **双版本原生提醒无损透传（`extractHostRuntimeReminders` + `mergeMessageSections`）**：打通宿主两级 `<context_budget>` 预算提醒与 `new_context` 换窗工具协同，以及 `<no_output_recovery>` / `<progress_only_recovery>` 自动续推提示；在工具回交挂起恢复与会话续接（`resume`）时按会话去重透传 `<context_budget>`（压缩后自动重置），每次触发原样透传恢复提示，解决 `v0.23.0` 续话时静默丢失动态提醒的问题；
+  - **末尾临时提醒豁免与防误触 Steering / 防误重建会话（`isHostEphemeralReminderMessage` + `computeSystemSignature`）**：识别最新 `main` 在自定义端点追加的请求级末尾 `role:"user"` 临时提醒，避免在工具回交续跑、重试批量提取与新轮判定中误触发用户打断（`session/cancel`）或错误续推提示；`computeSystemSignature` 与 `keyFor` 自动剥离 `<context_budget>`、`<no_output_recovery>`、`<progress_only_recovery>`、`<resumable_delegations>` 及 `tool_activation` 动态片段，防止宿主按轮次挂载/移除提醒时误判系统指令变更而销毁活跃会话；
+  - **裁剪重复自建引导**：移除 `formatCompactionCheckpoint` 中与宿主原生 `<context_budget>` 重叠的预算说教文案，仅保留宿主尚无原生替代的 `TodoWrite` 跨压缩进度锚定、防跨压缩重复作答、纯文本摘要护栏及校准水位隔离。
+
 ## 2.4.2
 
 - **长任务多轮压缩防复读、结构感知摘要裁剪与客观动态预算态势（无硬门限强制收敛）**：

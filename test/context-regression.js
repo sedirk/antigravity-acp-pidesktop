@@ -1181,7 +1181,7 @@ test('v2.4.2 anti-repeat-answer, structure-aware summary clipping, TodoWrite sta
   assert.ok(cpRound1WithTodo.includes('本轮已持续运行 3 分钟'));
   assert.ok(cpRound1WithTodo.includes('已完成 0/3 项 · 当前焦点：「Migrate module A」'));
   assert.ok(cpRound1WithTodo.includes('[本轮待办快照锚点'));
-  assert.ok(cpRound1WithTodo.includes('动态预算自评与调档：网关不设固定压缩次数上限'));
+  assert.ok(!cpRound1WithTodo.includes('动态预算自评与调档'), 'duplicate budget tier lecture removed in favor of host native <context_budget>');
 
   // Two rewrites without closing any item + second compaction without progress -> surfaces stagnation, drift, and baseline anchor
   const rewrite1 = extractActiveTurnTodoSnapshots(normalizeMessages({ input: [
@@ -1408,6 +1408,309 @@ test('v2.4.2 HTTP bridged TodoWrite persistence, cumulative sessionCompactionCou
     assert.ok(t2c3.prompt.includes('同一用户请求轮次内已连续触发第 3 次上下文压缩（本话题累计第 5 次）'), 'Turn 2 round 3 surfaces both per-turn round (3) and cumulative topic count (5)');
   } finally {
     if (gateway) await gateway.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('v2.4.3 host-native reuse: dual-version <context_budget>, new_context, <no_output_recovery>/<progress_only_recovery>, and systemSig immunity', async () => {
+  const {
+    createGateway, normalizeMessages, computeSystemSignature, extractHostRuntimeReminders, isHostEphemeralReminderMessage,
+  } = require('../lib/server.js');
+  const net = require('node:net');
+  const http = require('node:http');
+  const dir = fs.mkdtempSync(path.join(process.env.PI_SCRATCH_DIR || os.tmpdir(), 'v243-host-native-'));
+
+  const tier1Budget = [
+    '<context_budget>',
+    'About 14,200 tokens of working context remain before this conversation is compacted.',
+    'Start closing out: write anything durable to files, and prefer targeted reads over broad exploration.',
+    'You may call new_context to start the new window yourself once the current step is at a clean stopping point.',
+    '</context_budget>',
+  ].join('\n');
+  const tier2FallbackBudget = [
+    '<context_budget>',
+    'The working context is at its limit: the next request compacts this conversation automatically.',
+    'Write down now, in this turn, whatever must survive — file paths, decisions, and the exact next step — because unsummarized detail will not be available afterwards.',
+    '</context_budget>',
+  ].join('\n');
+  const silentNudge = [
+    '<no_output_recovery>',
+    'Your previous turn ended with no visible text and no tool call, so the user saw nothing happen.',
+    '</no_output_recovery>',
+  ].join('\n');
+  const progressNudge = [
+    '<progress_only_recovery>',
+    'Your last message announced next steps but contained no tool call, so the autonomous run would have stopped mid-task.',
+    '</progress_only_recovery>',
+  ].join('\n');
+  const toolActivationJson = '{"version":1,"snapshot":"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef","active":["PluginCheck","TodoWrite"]}';
+
+  // 1. Unit checks: systemSig immunity + inline backtick safety + section folding
+  const baseInstructions = 'You are PI-Desktop. Inline mention of `<context_budget>` in AGENTS.md stays intact.';
+  const baseSig = computeSystemSignature([], { instructions: baseInstructions });
+  assert.equal(
+    computeSystemSignature(
+      [{ role: 'system', content: '', sections: { context_budget: tier1Budget, tool_activation: toolActivationJson } }],
+      { instructions: `${baseInstructions}\n\n${tier1Budget}\n\n${toolActivationJson}` },
+    ),
+    baseSig,
+    'v0.23.0 <context_budget> + tool_activation must not alter systemSig',
+  );
+  assert.equal(
+    computeSystemSignature([], { instructions: `${baseInstructions}\n\n${silentNudge}` }),
+    baseSig,
+    '<no_output_recovery> must not alter systemSig',
+  );
+  assert.equal(
+    computeSystemSignature([], { instructions: `${baseInstructions}\n\n${progressNudge}\n\nUpdated system prompt section "context_budget":\n\n${tier2FallbackBudget}` }),
+    baseSig,
+    '<progress_only_recovery> and section wrapper must not alter systemSig',
+  );
+  assert.notEqual(
+    computeSystemSignature([], { instructions: `${baseInstructions}\nMode changed to Plan.` }),
+    baseSig,
+    'genuine system instruction changes must still update systemSig',
+  );
+  assert.equal(isHostEphemeralReminderMessage({ role: 'user', content: tier1Budget }), true);
+  assert.equal(isHostEphemeralReminderMessage({ role: 'user', content: `请问\n${tier1Budget}\n是什么意思？` }), false, 'human message quoting <context_budget> must remain human');
+  const extractedDup = extractHostRuntimeReminders(
+    [{ role: 'system', content: '', sections: { context_budget: tier1Budget } }, { role: 'user', content: tier1Budget }],
+    { instructions: `${baseInstructions}\n\n${tier1Budget}` },
+  );
+  assert.equal(extractedDup.budget.length, 1, 'duplicate <context_budget> across instructions/sections/user must deduplicate');
+
+  // 2. End-to-end bridged HTTP tests for v0.23.0 and latest main
+  let newSessionCount = 0;
+  let cancelCount = 0;
+  let bridgeUrl = '';
+  const promptLog = [];
+  const toolResolutionLog = [];
+  let nextBehavior = 'call-read-1';
+
+  function mcpCall(url, method, params) {
+    return new Promise((resolve, reject) => {
+      const u = new URL(url);
+      const body = Buffer.from(JSON.stringify({ jsonrpc: '2.0', id: 1, method, params }));
+      const req = http.request({
+        hostname: u.hostname, port: u.port, path: u.pathname + u.search, method: 'POST',
+        headers: { 'content-type': 'application/json', 'content-length': body.length },
+      }, (res) => {
+        const chunks = [];
+        res.on('data', (c) => chunks.push(c));
+        res.on('end', () => {
+          const raw = Buffer.concat(chunks).toString('utf8');
+          const dataLine = raw.split(/\r?\n/).find((l) => l.startsWith('data: '));
+          resolve(JSON.parse(dataLine ? dataLine.slice(6) : raw));
+        });
+      });
+      req.on('error', reject);
+      req.end(body);
+    });
+  }
+
+  const acp = {
+    state: 'ready', pid: 55243, binPath: 'fake-243', lastError: null,
+    policyBySession: new Map(), models: { availableModels: [{ modelId: 'gemini-4-carbon' }] },
+    start: async () => {}, discover: async () => {}, status: () => ({ ready: true }),
+    alive: () => true, ensure: async () => ({}), cwdFor: async () => dir, resolveModel: (m) => m || 'gemini-4-carbon',
+    notify(method) { if (method === 'session/cancel') cancelCount += 1; },
+    abandon() {},
+    async request(method, params) {
+      if (method === 'session/new') {
+        newSessionCount += 1;
+        const mcp = (params.mcpServers || []).find((s) => s.name === 'pi-bridge');
+        if (mcp) bridgeUrl = mcp.url;
+        return { sessionId: `sid-243-${newSessionCount}`, models: { availableModels: [{ modelId: 'gemini-4-carbon' }], currentModelId: 'gemini-4-carbon' } };
+      }
+      if (method === 'session/set_model' || method === 'session/close') return {};
+      if (method === 'session/prompt') {
+        const sid = params.sessionId;
+        const pText = (params.prompt || []).map((b) => b.text || '').join('\n');
+        promptLog.push({ sid, text: pText });
+        const emit = (update) => {
+          if (typeof this.onNotification === 'function') {
+            this.onNotification({ method: 'session/update', params: { sessionId: sid, update } });
+          }
+        };
+        if (nextBehavior === 'call-read-1') {
+          const listed = await mcpCall(bridgeUrl, 'tools/list', {});
+          const toolNames = ((listed.result && listed.result.tools) || []).map((t) => t.name);
+          assert.ok(toolNames.includes('new_context'), 'host new_context core tool must be projected via MCP bridge');
+          const res1 = await mcpCall(bridgeUrl, 'tools/call', { name: 'Read', arguments: { path: 'a.js' } });
+          toolResolutionLog.push(res1.result.content.map((c) => c.text || '').join('\n'));
+          const res2 = await mcpCall(bridgeUrl, 'tools/call', { name: 'Read', arguments: { path: 'b.js' } });
+          toolResolutionLog.push(res2.result.content.map((c) => c.text || '').join('\n'));
+          const res3 = await mcpCall(bridgeUrl, 'tools/call', { name: 'Read', arguments: { path: 'c.js' } });
+          toolResolutionLog.push(res3.result.content.map((c) => c.text || '').join('\n'));
+          const resNc = await mcpCall(bridgeUrl, 'tools/call', { name: 'new_context', arguments: {} });
+          toolResolutionLog.push(resNc.result.content.map((c) => c.text || '').join('\n'));
+          emit({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Writing next step.' } });
+          return { stopReason: 'end_turn' };
+        }
+        if (nextBehavior === 'silent-finish') {
+          return { stopReason: 'end_turn' };
+        }
+        emit({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Recovered and completed!' } });
+        return { stopReason: 'end_turn' };
+      }
+      return {};
+    },
+  };
+
+  const gateway = createGateway({
+    acp,
+    limiter: { run: (f) => f(), stats: () => ({}) },
+    getConfig: () => ({ bind: '127.0.0.1', port: 0, bridgeTools: true, toolPolicy: 'all', defaultModel: 'gemini-4-carbon', promptTimeoutMs: 5000, promptIdleTimeoutMs: 5000, maxSessions: 10, cancelOnDisconnect: false, source: path.join(dir, 'config.json') }),
+    log: () => {},
+  });
+  const port = await new Promise((resolve) => {
+    const s = net.createServer();
+    s.listen(0, '127.0.0.1', () => { const p = s.address().port; s.close(() => resolve(p)); });
+  });
+  await gateway.listen([port]);
+
+  const declaredTools = [
+    { type: 'function', name: 'Read', description: 'Read file', parameters: { type: 'object', properties: { path: { type: 'string' } } } },
+    { type: 'function', name: 'new_context', description: 'Start a new context window.', parameters: { type: 'object', properties: {} } },
+  ];
+  function postResponses(payload) {
+    return new Promise((resolve, reject) => {
+      const body = Buffer.from(JSON.stringify({
+        model: 'gemini-4-carbon',
+        stream: true,
+        prompt_cache_key: 'host-native-conv-243',
+        tools: declaredTools,
+        ...payload,
+      }));
+      const req = http.request({
+        hostname: '127.0.0.1', port, path: '/v1/responses', method: 'POST',
+        headers: { 'content-type': 'application/json', 'content-length': body.length },
+      }, (res) => {
+        const raw = [];
+        res.on('data', (c) => raw.push(c));
+        res.on('end', () => {
+          const text = Buffer.concat(raw).toString('utf8');
+          let callId = '';
+          let callName = '';
+          let outText = '';
+          for (const line of text.split('\n')) {
+            if (!line.startsWith('data: ') || line === 'data: [DONE]') continue;
+            try {
+              const ev = JSON.parse(line.slice(6));
+              if (ev.type === 'response.output_item.done' && ev.item && ev.item.type === 'function_call') {
+                callId = ev.item.call_id;
+                callName = ev.item.name;
+              }
+              if (ev.type === 'response.output_text.delta' && ev.delta) outText += ev.delta;
+            } catch { /* ignore */ }
+          }
+          resolve({ status: res.statusCode, callId, callName, outText });
+        });
+      });
+      req.on('error', reject);
+      req.end(body);
+    });
+  }
+
+  try {
+    const transcript = [{ role: 'user', content: 'Refactor gateway to reuse host runtime features.' }];
+
+    // Leg 1: initial turn parks Read('a.js')
+    const r1 = await postResponses({ instructions: baseInstructions, input: transcript });
+    assert.equal(r1.callName, 'Read');
+    assert.equal(newSessionCount, 1);
+
+    // Leg 2 (v0.23.0 shape): tool output + <context_budget> in instructions AND system sections -> delivered ONCE, no Steering cancel!
+    transcript.push(
+      { type: 'function_call', call_id: r1.callId, name: 'Read', arguments: '{"path":"a.js"}' },
+      { type: 'function_call_output', call_id: r1.callId, output: 'FILE_A_BODY' },
+    );
+    const r2 = await postResponses({
+      instructions: `${baseInstructions}\n\n${tier1Budget}`,
+      input: [
+        { role: 'system', content: '', sections: { context_budget: tier1Budget } },
+        ...transcript,
+      ],
+    });
+    assert.equal(r2.callName, 'Read');
+    assert.equal(cancelCount, 0, 'v0.23.0 <context_budget> must not cancel parked turn');
+    assert.ok(toolResolutionLog[0].includes('FILE_A_BODY') && toolResolutionLog[0].includes(tier1Budget), 'v0.23.0 <context_budget> must be forwarded on bridged tool resume');
+    assert.equal(toolResolutionLog[0].split('<context_budget>').length - 1, 1, 'v0.23.0 <context_budget> must not duplicate');
+    assert.ok(!toolResolutionLog[0].includes('宿主本轮因工具连续报错'), 'must not inject fake error steering header');
+
+    // Leg 3: same Tier-1 <context_budget> repeated on next tool leg -> deduplicated (not spammed twice!)
+    transcript.push(
+      { type: 'function_call', call_id: r2.callId, name: 'Read', arguments: '{"path":"b.js"}' },
+      { type: 'function_call_output', call_id: r2.callId, output: 'FILE_B_BODY' },
+    );
+    const r3 = await postResponses({
+      instructions: `${baseInstructions}\n\n${tier1Budget}`,
+      input: transcript,
+    });
+    assert.equal(r3.callName, 'Read');
+    assert.ok(!toolResolutionLog[1].includes('<context_budget>'), 'identical Tier-1 <context_budget> must not be spammed again in same window');
+
+    // Leg 4 (latest main shape): Tier-2 fallback <context_budget> appended as trailing request-only role:"user" -> NOT treated as Steering!
+    transcript.push(
+      { type: 'function_call', call_id: r3.callId, name: 'Read', arguments: '{"path":"c.js"}' },
+      { type: 'function_call_output', call_id: r3.callId, output: 'FILE_C_BODY' },
+    );
+    const r4 = await postResponses({
+      instructions: baseInstructions,
+      input: [
+        ...transcript,
+        { role: 'user', content: [{ type: 'input_text', text: tier2FallbackBudget }] },
+      ],
+    });
+    assert.equal(r4.callName, 'new_context', 'model can invoke new_context right after receiving Tier-2 <context_budget>');
+    assert.equal(cancelCount, 0, 'latest main trailing user <context_budget> must NOT trigger Steering cancel');
+    assert.ok(toolResolutionLog[2].includes(tier2FallbackBudget), 'latest main trailing user <context_budget> must reach ACP');
+    assert.ok(!toolResolutionLog[2].includes('宿主本轮因工具连续报错'), 'latest main trailing user <context_budget> must NOT inject fake error narrative');
+
+    // Leg 5: complete new_context tool call -> turn finishes with progress-only text ("Writing next step.")
+    transcript.push(
+      { type: 'function_call', call_id: r4.callId, name: 'new_context', arguments: '{}' },
+      { type: 'function_call_output', call_id: r4.callId, output: 'A new context window will start with a summary of the conversation history.' },
+    );
+    const r5 = await postResponses({ instructions: baseInstructions, input: transcript });
+    assert.equal(r5.outText, 'Writing next step.');
+    assert.equal(newSessionCount, 1);
+
+    // Leg 6 (Host rerunProgressOnlyTurn): host removes trailing assistant message (transcript still ends in tool output!) and appends <progress_only_recovery> to instructions
+    nextBehavior = 'complete';
+    const r6 = await postResponses({
+      instructions: `${baseInstructions}\n\n${progressNudge}`,
+      input: transcript,
+    });
+    assert.equal(r6.outText, 'Recovered and completed!');
+    assert.equal(newSessionCount, 1, 'progress_only_recovery rerun must reuse live ACP session without rebuilding');
+    const progressPrompt = promptLog[promptLog.length - 1].text;
+    assert.ok(progressPrompt.includes('<progress_only_recovery>'), 'progress_only_recovery must be forwarded to resumed ACP session');
+    assert.ok(!progressPrompt.includes('FILE_A_BODY') && !progressPrompt.includes('FILE_B_BODY'), 'recovery rerun must not re-dump historical tool outputs');
+
+    // Leg 7 (Next human turn after instructions restored + tool_activation added): NO false isBranchRevision or isSystemPromptChanged!
+    transcript.push(
+      { role: 'assistant', content: 'Recovered and completed!' },
+      { role: 'user', content: 'Now run a quick final check.' },
+    );
+    nextBehavior = 'silent-finish';
+    await postResponses({
+      instructions: `${baseInstructions}\n\n${toolActivationJson}`,
+      input: transcript,
+    });
+    assert.equal(newSessionCount, 1, 'restoring instructions after recovery + vanished ephemeral user <context_budget> + tool_activation must keep same ACP session');
+
+    // Leg 8 (Host rerunSilentTurn on user-ending transcript): forwards <no_output_recovery> instead of generic retry prompt
+    nextBehavior = 'complete';
+    const r8 = await postResponses({
+      instructions: `${baseInstructions}\n\n${toolActivationJson}\n\n${silentNudge}`,
+      input: transcript,
+    });
+    assert.equal(r8.outText, 'Recovered and completed!');
+    assert.equal(newSessionCount, 1, 'no_output_recovery rerun must reuse live ACP session');
+    assert.ok(promptLog[promptLog.length - 1].text.includes('<no_output_recovery>'), 'no_output_recovery must reach resumed ACP session');
+  } finally {
+    await gateway.close();
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
