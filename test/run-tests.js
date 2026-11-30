@@ -1260,6 +1260,60 @@ async function main() {
     assert.strictEqual(nullTaskOk.args.subagent_type, undefined);
   });
 
+  await suite('bridge: Bash timeout 宿主 D329 毫秒盲区自动折算与契约提醒（防死循环卡数小时）', async () => {
+    const { projectTools, validateBridgedToolCall, summarizeToolSignatures } = require(path.join(root, 'lib/bridge.js'));
+    const bashTools = projectTools([
+      {
+        type: 'function',
+        name: 'Bash',
+        parameters: {
+          type: 'object',
+          required: ['command'],
+          properties: {
+            command: { type: 'string' },
+            timeout: { type: 'number', minimum: 1, maximum: 100000000 },
+            runInBackground: { type: 'boolean' },
+          },
+        },
+      },
+    ]);
+    const sigText = summarizeToolSignatures(bashTools);
+    assert.ok(sigText.includes('pi-bridge_Bash 的 timeout 单位为秒'), '工具签名速查必须提示 Bash timeout 单位为秒');
+
+    const msCases = [
+      [1000, 1],
+      [2500, 3],
+      [5000, 5],
+      [10000, 10],
+      [15000, 15],
+      [20000, 20],
+      [30000, 30],
+      [60000, 60],
+      [30000000, 21600],
+    ];
+    for (const [rawTimeout, expectedSec] of msCases) {
+      const res = validateBridgedToolCall(bashTools[0], { command: 'echo ok', timeout: rawTimeout });
+      assert.strictEqual(res.ok, true);
+      assert.strictEqual(res.args.timeout, expectedSec, `毫秒习惯值 ${rawTimeout} 应折算为 ${expectedSec} 秒`);
+    }
+
+    const secCases = [1, 15, 60, 300, 600, 900, 1200, 1500, 1800, 3600, 7200, 9000, 18000, 21600];
+    for (const sec of secCases) {
+      const res = validateBridgedToolCall(bashTools[0], { command: 'dotnet test', timeout: sec });
+      assert.strictEqual(res.ok, true);
+      assert.strictEqual(res.args.timeout, sec, `合法秒数 ${sec} 必须原样保留`);
+    }
+
+    const nullClean = validateBridgedToolCall(bashTools[0], { command: 'pwd', timeout: null, runInBackground: null, notifyOnExit: null });
+    assert.strictEqual(nullClean.ok, true);
+    assert.strictEqual(nullClean.args.timeout, undefined);
+    assert.strictEqual(nullClean.args.runInBackground, undefined);
+    assert.strictEqual(nullClean.args.notifyOnExit, undefined);
+
+    const strMs = validateBridgedToolCall(bashTools[0], { command: 'pwd', timeout: '15000' });
+    assert.strictEqual(strMs.args.timeout, 15, '字符串毫秒值也应归一折算为秒');
+  });
+
   await suite('acp-1.5.0: 运行时元数据升级检测、能力协商、Turn Usage 明细与 usage_update 零值保护', async () => {
     const http = require('node:http');
     const plugin = require(path.join(root, 'main.js'));

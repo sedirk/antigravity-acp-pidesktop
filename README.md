@@ -18,7 +18,7 @@
 
 ---
 
-**2.4.3（默认运行时 `agy-acp-server 1.5.2`）：** 直接复用 PI-Desktop 宿主原生两级 `<context_budget>` 预算提醒与 `new_context` 换窗工具协同，以及 `<no_output_recovery>` / `<progress_only_recovery>` 自动续推恢复（同时兼容已装 `v0.23.0` 与最新 `main`），豁免请求级临时提醒与动态指令片段以防误触用户打断（Steering）或误销毁活跃会话，并精简网关重复预算文案；延续 `2.4.2` 双层防跨压缩重复回答、结构感知 `<summary>` 裁剪、`TodoWrite` 进度锚定与校准水位隔离。见[工具栏读数](docs/CONTEXT-METER.md)，`/acp-context` 仍可使用；若在 **PI-Desktop `v0.23.0`** 上希望启用原生底栏单圆环合一及 Sidecar OOM 防卡死增强，可使用 Release 附带的[可选一键宿主补丁](#4-可选pi-desktop-v0230-原生单圆环一键补丁)。
+**2.4.4（默认运行时 `agy-acp-server 1.5.2`）：** 新增 `pi-bridge_Bash(timeout)` 宿主 `D329` 毫秒折算盲区自动还原与契约提示（自动将 `1000..21600` 盲区内的 `5000`/`10000`/`15000`/`20000` 等毫秒习惯值还原为秒，同时完整保留常规分钟与半小时/整小时长编译秒数，根治脚本异常死循环卡停数小时的问题）；延续 `2.4.3` 原生 `<context_budget>` 与自动恢复机制双版本复用、`2.4.2` 防跨压缩复读与 `TodoWrite` 进度锚定。见[工具栏读数](docs/CONTEXT-METER.md)，`/acp-context` 仍可使用；若在 **PI-Desktop `v0.23.0`** 上希望启用原生底栏单圆环合一及 Sidecar OOM 防卡死增强，可使用 Release 附带的[可选一键宿主补丁](#4-可选pi-desktop-v0230-原生单圆环一键补丁)。
 
 ## 📑 目录
 
@@ -104,7 +104,7 @@ flowchart TD
 
 ### 1. 安装插件
 
-1. 前往 [Releases 发布页面](https://github.com/sedirk/antigravity-acp-pidesktop/releases) 下载最新版本的 `.piplug` 安装包（如 `local.antigravity-acp-2.4.3.piplug`）。
+1. 前往 [Releases 发布页面](https://github.com/sedirk/antigravity-acp-pidesktop/releases) 下载最新版本的 `.piplug` 安装包（如 `local.antigravity-acp-2.4.4.piplug`）。
 2. 在 **PI-Desktop** 中打开 **设置** → **插件**。
 3. 点击右上角 **从本地安装**，选择刚下载的 `.piplug` 文件。
 4. 安装完成后，插件后台将自动初始化并在默认端口 `41910` 启动网关服务。
@@ -159,7 +159,7 @@ flowchart TD
      ```powershell
      powershell -ExecutionPolicy Bypass -File .\install-patch.ps1 -InstallDir "D:\你的路径\PI-Desktop"
      ```
-4. **插件联动**：若当前电脑已安装 `Antigravity ACP v2.4.0+`，重启后自动启用原生单圆环（强烈建议同步升级至最新 `v2.4.3`；若仍为 `v2.3.9` 也会自动同步兼容桥接脚本）；若在另一台新电脑上首次部署，可直接导入最新 `.piplug` 安装包（或补丁包附带的 `plugin\local.antigravity-acp-2.4.1.piplug`）并开启 `agent.extension` 与 `renderer.extension` 权限。
+4. **插件联动**：若当前电脑已安装 `Antigravity ACP v2.4.0+`，重启后自动启用原生单圆环（强烈建议同步升级至最新 `v2.4.4`；若仍为 `v2.3.9` 也会自动同步兼容桥接脚本）；若在另一台新电脑上首次部署，可直接导入最新 `.piplug` 安装包（或补丁包附带的 `plugin\local.antigravity-acp-2.4.1.piplug`）并开启 `agent.extension` 与 `renderer.extension` 权限。
 
 #### 环境预检与一键无损回滚
 
