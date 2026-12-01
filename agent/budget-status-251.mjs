@@ -1,7 +1,8 @@
-// PI-Desktop >=0.24.0 trusted Agent extension.
+// Read-only ACP observation + PI input-budget reader for PI-Desktop >=0.24.0.
 // Relies on native contextRequestId pairing and getContextUsage().autoCompactAt (PR #2451).
 // Keeping a before_provider_request handler also signals hasOpaqueCachePrefixHooks() to 0.24.0
 // foreground cache warming (PR #2545), protecting stateful ACP sessions from idle prefix replays.
+// Feeds /acp-context and the 0.24.0 native session context card without flickering drops between steps.
 import { endpoint, receiptURL, readReceipt } from './receipt.mjs';
 import meterLink from '../lib/meter-link.js';
 
@@ -177,7 +178,8 @@ export default function register(pi) {
     if (!s) return;
     s.turnAt = Date.now();
     s.expect = undefined;
-    meter(s, 'drop');
+    // Keep the last confirmed reading steady while the next turn starts;
+    // model switches still drop immediately via current(ctx, s) -> forget(s).
     current(ctx, s);
     s.ended = false;
     s.compacting = false;
@@ -188,7 +190,6 @@ export default function register(pi) {
     const s = state(ctx);
     if (!s) return;
     if (!s.turnAt) s.turnAt = Date.now();
-    meter(s, 'drop');
     const k = current(ctx, s);
     if (!k) return;
     expectHeaders(s, k, e);

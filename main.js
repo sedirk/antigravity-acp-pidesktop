@@ -797,12 +797,14 @@ function onContextCardItems(input) {
   const zh = isZhLocale(input.locale);
   const rows = [];
   const rt = runtimeStatus();
-  const auth = authStatus();
-  const gwPort = gateway ? gateway.port() : (config && config.port) || 0;
-  const acpSt = acp ? acp.status() : null;
-  const sessionCount = gateway ? gateway.listSessions().length : 0;
+  const auth = rt.auth || authStatus();
+  const gwStatus = gateway && typeof gateway.status === 'function' ? gateway.status() : null;
+  const gwPort = (gwStatus && gwStatus.port) || (config && config.port) || 0;
+  const acpSt = acp && typeof acp.status === 'function' ? acp.status() : null;
+  const acpReady = Boolean((acpSt && (acpSt.running || acpSt.ready)) || rt.ready);
+  const sessionCount = gateway && typeof gateway.listSessions === 'function' ? gateway.listSessions().length : 0;
 
-  if (!rt.installed) {
+  if (!rt.binExists) {
     rows.push({
       id: 'gateway',
       title: zh ? 'ACP 运行时未安装' : 'ACP runtime not installed',
@@ -819,14 +821,14 @@ function onContextCardItems(input) {
       onSelect: 'open_config',
     });
   } else if (gateway) {
-    const readyText = acpSt && acpSt.ready ? (zh ? '运行时就绪' : 'Runtime ready') : (zh ? '按需唤醒' : 'On-demand');
+    const readyText = acpReady ? (zh ? '运行时就绪' : 'Runtime ready') : (zh ? '按需唤醒' : 'On-demand');
     rows.push({
       id: 'gateway',
       title: zh ? `网关运行中 :${gwPort}` : `Gateway active :${gwPort}`,
       detail: zh
         ? `${readyText} · 活跃会话 ${sessionCount} · v${rt.installedVersion || RUNTIME.version}`
         : `${readyText} · ${sessionCount} active session(s) · v${rt.installedVersion || RUNTIME.version}`,
-      status: acpSt && acpSt.ready ? 'completed' : 'idle',
+      status: acpReady ? 'completed' : 'idle',
       onSelect: 'open_config',
     });
   } else {
@@ -903,7 +905,6 @@ module.exports = {
   onPanelInvoke,
   onContextCardItems,
   onContextCardAction,
-  async onRendererCall(method, args) { return contextMeter ? contextMeter.read(method, args) : null; },
   async onLoad() {
     pi = globalThis.pi;
     if (!pi) throw new Error('宿主 plugin API 不可用：onLoad 之前应当存在全局 pi');
@@ -958,6 +959,9 @@ module.exports = {
     setDataPath: (value) => { dataPath = value; },
     get workspaceCwd() { return workspaceCwd; },
     setConfig: (value) => { config = value; },
+    setAcp: (value) => { acp = value; },
+    setGateway: (value) => { gateway = value; },
+    setContextMeter: (value) => { contextMeter = value; },
     reloadConfig,
     startService,
     stopService,

@@ -3136,13 +3136,18 @@ async function main() {
     }
   });
 
-  await suite('0.24.0 适配：manifest、display_name、Bash 10s 契约与 contextCards', async () => {
-    assert.strictEqual(manifest.version, '2.5.0');
+  await suite('0.24.0 适配：manifest、display_name、Bash 10s 契约与 contextCards（单环无闪烁）', async () => {
+    assert.strictEqual(manifest.version, '2.5.1');
     assert.strictEqual(manifest.engines && manifest.engines.piDesktop, '>=0.24.0');
     assert.ok(manifest.permissions.includes('ui.contextCards'));
-    assert.deepStrictEqual(manifest.contributes.agentExtensions, ['agent/budget-status-250.mjs']);
-    assert.ok(fs.existsSync(path.join(root, 'agent/budget-status-250.mjs')));
-    assert.ok(!fs.existsSync(path.join(root, 'agent/budget-status-241.mjs')), '已下线的旧扩展入口 241 不应残留');
+    assert.ok(!manifest.permissions.includes('renderer.extension'), 'v2.5.1 不再挂载输入框第二圆环，不应申请 renderer.extension 权限');
+    assert.strictEqual(manifest.renderer, undefined);
+    assert.strictEqual(manifest.rendererActions, undefined);
+    assert.strictEqual(manifest.rendererCallMethods, undefined);
+    assert.deepStrictEqual(manifest.contributes.agentExtensions, ['agent/budget-status-251.mjs']);
+    assert.ok(fs.existsSync(path.join(root, 'agent/budget-status-251.mjs')));
+    assert.ok(!fs.existsSync(path.join(root, 'agent/budget-status-250.mjs')), '已下线的旧扩展入口 250 不应残留');
+    assert.ok(!fs.existsSync(path.join(root, 'renderer/context-meter.mjs')), '已下线的输入框插件圆环不应残留');
     assert.strictEqual(manifest.contributes.views[0].scope, 'global');
     const card = manifest.contributes.contextCards[0];
     assert.strictEqual(card.id, 'antigravity-acp-status');
@@ -3181,17 +3186,69 @@ async function main() {
     const mainMod = require(path.join(root, 'main.js'));
     assert.strictEqual(typeof mainMod.onContextCardItems, 'function');
     assert.strictEqual(typeof mainMod.onContextCardAction, 'function');
+    assert.strictEqual(mainMod.onRendererCall, undefined);
     assert.deepStrictEqual(mainMod.onContextCardItems({ id: 'other-card', sessionId: 's1', locale: 'zh-CN' }), []);
     const zhRows = mainMod.onContextCardItems({ id: 'antigravity-acp-status', sessionId: 's1', locale: 'zh-CN' });
     const enRows = mainMod.onContextCardItems({ id: 'antigravity-acp-status', sessionId: 's1', locale: 'en' });
     assert.ok(Array.isArray(zhRows) && zhRows.length >= 1);
     assert.ok(Array.isArray(enRows) && enRows.length >= 1);
-    for (const row of [...zhRows, ...enRows]) {
-      assert.ok(/^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/.test(row.id));
-      assert.ok(typeof row.title === 'string' && row.title.trim().length > 0 && Buffer.byteLength(row.title, 'utf8') <= 256);
-      if ('detail' in row) assert.ok(typeof row.detail === 'string' && Buffer.byteLength(row.detail, 'utf8') <= 1024);
-      if ('status' in row) assert.ok(['running', 'completed', 'failed', 'idle'].includes(row.status));
-      if ('onSelect' in row) assert.ok(/^[A-Za-z][A-Za-z0-9_-]{0,63}$/.test(row.onSelect));
+
+    // 真实 gateway 实例回归：防止调用不存在的 gateway.port() 及 rt.installed/acpSt.ready 字段错配导致运行时浮卡静默失败或误报未安装
+    const prevCfg = mainMod._internals.config;
+    const prevAcp = mainMod._internals.acp;
+    const prevGw = mainMod._internals.gateway;
+    const prevGeminiHome = process.env.GEMINI_HOME;
+    const tmpGeminiHome = fs.mkdtempSync(path.join(os.tmpdir(), 'acp-card-auth-'));
+    const tmpAuthDir = path.join(tmpGeminiHome, 'antigravity-acp');
+    fs.mkdirSync(tmpAuthDir, { recursive: true });
+    fs.writeFileSync(path.join(tmpAuthDir, 'settings.json'), '{"ok":true}', 'utf8');
+    fs.writeFileSync(path.join(tmpAuthDir, 'acp_token.json'), '{"project_id":"demo"}', 'utf8');
+    process.env.GEMINI_HOME = tmpGeminiHome;
+    const fakeAcp = { ready: true, status: () => ({ running: true, pid: 1234, models: 3, agent: { version: '1.5.2' } }) };
+    const realGw = serverLib.createGateway({
+      acp: fakeAcp,
+      limiter: { stats: () => ({ limit: 0, active: 0, queued: 0 }) },
+      getConfig: () => ({ ...configLib.DEFAULTS, port: 0, bind: '127.0.0.1' }),
+      log: () => {},
+    });
+    const boundPort = await realGw.listen([0]);
+    try {
+      mainMod._internals.setConfig({ ...configLib.DEFAULTS, port: boundPort, bin: process.execPath });
+      mainMod._internals.setAcp(fakeAcp);
+      mainMod._internals.setGateway(realGw);
+      mainMod._internals.setContextMeter({
+        peekSession: (sid) => (sid === 's-live' ? {
+          modelId: 'gemini-4-neon',
+          budget: { tokens: 38000, limit: 224000, autoCompactAt: 201600 },
+          upstream: { used: 41000, size: 1048576 },
+        } : null),
+      });
+      const liveZh = mainMod.onContextCardItems({ id: 'antigravity-acp-status', sessionId: 's-live', locale: 'zh-CN' });
+      const liveEn = mainMod.onContextCardItems({ id: 'antigravity-acp-status', sessionId: 's-live', locale: 'en' });
+      const gwRowZh = liveZh.find((r) => r.id === 'gateway');
+      assert.ok(gwRowZh && gwRowZh.title.includes(`:${boundPort}`) && gwRowZh.detail.includes('运行时就绪') && gwRowZh.status === 'completed');
+      assert.ok(liveZh.some((r) => r.id === 'pi-budget' && r.detail.includes('201,600') && r.detail.includes('gemini-4-neon')));
+      assert.ok(liveZh.some((r) => r.id === 'acp-upstream' && r.detail.includes('41,000') && r.detail.includes('1,048,576')));
+      assert.ok(liveEn.some((r) => r.id === 'pi-budget' && r.detail.includes('Auto-compact at')));
+      // 其他会话严格隔离，不串显示 s-live 的水位
+      const otherSession = mainMod.onContextCardItems({ id: 'antigravity-acp-status', sessionId: 's-other', locale: 'zh-CN' });
+      assert.ok(!otherSession.some((r) => r.id === 'pi-budget' || r.id === 'acp-upstream'));
+      for (const row of [...zhRows, ...enRows, ...liveZh, ...liveEn, ...otherSession]) {
+        assert.ok(/^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/.test(row.id));
+        assert.ok(typeof row.title === 'string' && row.title.trim().length > 0 && Buffer.byteLength(row.title, 'utf8') <= 256);
+        if ('detail' in row) assert.ok(typeof row.detail === 'string' && Buffer.byteLength(row.detail, 'utf8') <= 1024);
+        if ('status' in row) assert.ok(['running', 'completed', 'failed', 'idle'].includes(row.status));
+        if ('onSelect' in row) assert.ok(/^[A-Za-z][A-Za-z0-9_-]{0,63}$/.test(row.onSelect));
+      }
+    } finally {
+      await realGw.close();
+      mainMod._internals.setContextMeter(null);
+      mainMod._internals.setGateway(prevGw);
+      mainMod._internals.setAcp(prevAcp);
+      mainMod._internals.setConfig(prevCfg);
+      if (prevGeminiHome === undefined) delete process.env.GEMINI_HOME;
+      else process.env.GEMINI_HOME = prevGeminiHome;
+      fs.rmSync(tmpGeminiHome, { recursive: true, force: true });
     }
   });
 

@@ -1,5 +1,12 @@
 # 变更记录
 
+## 2.5.1
+
+- **底部单圆环收敛、修复右上角原生会话上下文卡片崩溃并消除水位读数闪烁**：
+  - **下线底部插件第二圆环（`manifest.json` + `main.js` + 移除 `renderer/context-meter.mjs`）**：移除 `composer-right` 插槽渲染扩展、`renderer.extension` 权限、`rendererActions` / `rendererCallMethods` 与 `onRendererCall`，底部工具栏彻底回归 PI-Desktop 原生单一圆环，杜绝“一原一插”双环并存；插件独有的 PI 输入预算估算、宿主原生 `autoCompactAt` 自动压缩线与 ACP 上游 `used/size` 实测水位统一收敛到对话右上角 `0.24.0` 原生会话上下文浮卡与 `/acp-context`。
+  - **修复 `onContextCardItems` 静默抛错与状态字段错配导致 `Antigravity ACP` 卡片不显示或误报（`main.js`）**：修正 `gateway.port()` 误调用为安全读取 `gateway.status().port`，同时修复 `runtimeStatus().binExists` 误写为 `rt.installed` 与 `acp.status().running` 误写为 `acpSt.ready` 的字段错配，并补充带真实 `createGateway` 实例的端到端回归测试。
+  - **消除轮次切换与流式期间读数反复消失/闪回（`agent/budget-status-251.mjs`）**：扩展入口热隔离升级至 `agent/budget-status-251.mjs`（同步移除 `250`）；取消 `agent_start` 与 `before_provider_request` 阶段主动下发 `drop` 清空前一次样本的做法，保留上一次已确认读数直到下一条合格响应自然覆盖（仍保留模型切换、压缩前、异常中断与停机退场时的精准清理，以及针对 `0.24.0` PR `#2545` 前台缓存预热的 `before_provider_request` 只读监听防护）。
+
 ## 2.5.0
 
 - **全面拥抱 PI-Desktop `0.24.0` 正式版（最低宿主版本提升至 `>=0.24.0`）**：

@@ -18,7 +18,7 @@
 
 ---
 
-**2.5.0（最低要求 PI-Desktop `>=0.24.0`，默认运行时 `agy-acp-server 1.5.2`）：** 全面拥抱 PI-Desktop `0.24.0` 正式版——直接消费宿主原生 `contextRequestId` 请求配对与 `getContextUsage().autoCompactAt` 自动压缩线（上游 PR `#2451`），移除面向 `v0.23.0` 的宿主修复补丁及 `<0.24.0` 无 ID 启发式降级代码；输入框右侧水表 1:1 升级为 PI-Desktop 原生同款 SVG 环形进度圈 + 三档水位配色（零补丁、宿主升级不失效），并新增 `0.24.0` 原生会话上下文浮卡（`ui.contextCards`，右上角一键直览网关状态、PI 输入预算/自动压缩线与 ACP 上游实测水位）、`views[].scope: "global"`、`/v1/models` 顶层 `display_name` 补齐（对齐 `#2484`）、`Bash` 超 10 秒自动转后台契约提示（对齐 `#2536`）以及对实验性前台缓存预热（`#2545`）的天然免疫保护。圆环水表说明见[工具栏读数](docs/CONTEXT-METER.md)，`/acp-context` 仍可使用。
+**2.5.1（最低要求 PI-Desktop `>=0.24.0`，默认运行时 `agy-acp-server 1.5.2`）：** 全面拥抱 PI-Desktop `0.24.0` 正式版——直接消费宿主原生 `contextRequestId` 请求配对与 `getContextUsage().autoCompactAt` 自动压缩线（上游 PR `#2451`），移除面向 `v0.23.0` 的宿主修复补丁及 `<0.24.0` 无 ID 启发式降级代码；输入框右下角保持 PI-Desktop 原生单圆环（不再额外渲染第二个插件圆环），插件独有的网关状态、PI 输入预算估算 / 宿主自动压缩线与 ACP 上游实测水位统一收敛至 `0.24.0` 原生**会话上下文浮卡**（`ui.contextCards`，右上角常驻不闪烁）与 `/acp-context` 斜杠命令，并同步接入 `views[].scope: "global"`、`/v1/models` 顶层 `display_name` 补齐（对齐 `#2484`）、`Bash` 超 10 秒自动转后台契约提示（对齐 `#2536`）以及对实验性前台缓存预热（`#2545`）的天然免疫保护。读数口径说明见[会话上下文浮卡与水位读数](docs/CONTEXT-METER.md)。
 
 ## 📑 目录
 
@@ -103,7 +103,7 @@ flowchart TD
 
 ### 1. 安装插件
 
-1. 前往 [Releases 发布页面](https://github.com/sedirk/antigravity-acp-pidesktop/releases) 下载最新版本的 `.piplug` 安装包（如 `local.antigravity-acp-2.5.0.piplug`）。
+1. 前往 [Releases 发布页面](https://github.com/sedirk/antigravity-acp-pidesktop/releases) 下载最新版本的 `.piplug` 安装包（如 `local.antigravity-acp-2.5.1.piplug`）。
 2. 在 **PI-Desktop** 中打开 **设置** → **插件**。
 3. 点击右上角 **从本地安装**，选择刚下载的 `.piplug` 文件。
 4. 安装完成后，插件后台将自动初始化并在默认端口 `41910` 启动网关服务。
@@ -139,8 +139,8 @@ flowchart TD
 
 > [!NOTE]
 > **PI-Desktop `0.24.0+` 原生适配说明**：
-> - `v2.5.0` 要求 **PI-Desktop `>=0.24.0`**，无需任何宿主补丁即可完整运行。宿主已原生合入 `contextRequestId` 进程内请求配对与 `getContextUsage().autoCompactAt` 自动压缩线（`#2451`），`v0.23.0` 时代的可选宿主补丁已下线。
-> - 启用 `ui.contextCards` 权限后，对话右上角的**原生会话上下文卡片**会自动展示本会话的网关状态、PI 输入预算估算 / 自动压缩线与 ACP 上游实测水位；输入框右侧水表胶囊同样会在点击明细中展示宿主真实自动压缩线。
+> - `v2.5.1` 要求 **PI-Desktop `>=0.24.0`**，无需任何宿主补丁即可完整运行。宿主已原生合入 `contextRequestId` 进程内请求配对与 `getContextUsage().autoCompactAt` 自动压缩线（`#2451`），`v0.23.0` 时代的可选宿主补丁已下线。
+> - 输入框右下角仅保留 PI-Desktop 原生单圆环；启用 `ui.contextCards` 与 `agent.extension` 权限后，对话右上角的**原生会话上下文卡片**会自动按当前会话展示网关状态、PI 输入预算估算 / 自动压缩线与 ACP 上游实测水位，也可随时运行 `/acp-context` 查看。
 > - 扩展内保留的 `before_provider_request` 只读监听会自动向 `0.24.0` 前台缓存预热（`#2545`）标记不透明前缀钩子，防止有状态 ACP 会话在空闲时被误重放额外轮次。
 
 ---

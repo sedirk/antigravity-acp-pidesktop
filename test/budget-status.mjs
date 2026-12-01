@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 import http from 'node:http';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { dirname, join } from 'node:path';
-import register from '../agent/budget-status-250.mjs';
+import register from '../agent/budget-status-251.mjs';
 import { endpoint, receiptURL, observation, readReceipt } from '../agent/receipt.mjs';
 import meterLink from '../lib/meter-link.js';
 
@@ -298,7 +298,7 @@ test('a summary cannot establish the first ACP reading, even if its headers arri
   assert.match(h.notices.at(-1), /：75/);
 });
 
-test('meterLink publishes budget with native autoCompactAt and drops on shutdown', async (t) => {
+test('meterLink publishes budget with native autoCompactAt, stays steady across next turn start, and drops on shutdown', async (t) => {
   const received = [];
   const listener = meterLink.listen((m) => received.push(m));
   assert.equal(await listener.ready, true);
@@ -315,6 +315,11 @@ test('meterLink publishes budget with native autoCompactAt and drops on shutdown
   assert.equal(sampleMsg.budget?.tokens, 131752);
   assert.equal(sampleMsg.budget?.limit, 224000);
   assert.equal(sampleMsg.budget?.autoCompactAt, 201600);
+  // Next turn / tool loop request must not drop the last confirmed reading (prevents context card flicker).
+  h.emit('agent_start');
+  h.emit('before_provider_request', { contextRequestId: 2, payload: {} });
+  await wait(50);
+  assert.equal(received.some((m) => m.sessionId === 'meter-0240-session' && m.phase === 'drop'), false);
   h.emit('session_shutdown');
   for (let i = 0; i < 40 && !received.some((m) => m.sessionId === 'meter-0240-session' && m.phase === 'drop'); i++) {
     await wait(15);
@@ -349,13 +354,14 @@ test('actual plugin grant/index/runner and slash command (no model traffic)', { 
   let runner;
   try {
     const m = await runtime.loadFromPath(root, ['ui.panel', 'ui.view', 'background.service']);
-    assert.equal(m.version, '2.5.0');
+    assert.equal(m.version, '2.5.1');
     assert.equal(runtime.rendererDescriptor(id), undefined);
     assert.deepEqual(runtime.getAgentExtensions(), []);
     await runtime.loadFromPath(root, m.permissions);
-    assert.ok(runtime.rendererDescriptor(id));
-    assert.deepEqual(m.rendererActions, ['plugin.call']);
-    assert.deepEqual(m.rendererCallMethods, ['readContextMeter']);
+    assert.equal(runtime.rendererDescriptor(id), undefined);
+    assert.equal(m.renderer, undefined);
+    assert.equal(m.rendererActions, undefined);
+    assert.equal(m.rendererCallMethods, undefined);
     const specs = runtime.getAgentExtensions().map((x) => ({ id: x.id, entry: x.entry, label: x.pluginName, source: 'plugin', root: x.root }));
     assert.equal(specs.length, 1);
     const ui = [];
