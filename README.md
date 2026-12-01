@@ -12,13 +12,13 @@
   <a href="https://github.com/sedirk/antigravity-acp-pidesktop/releases"><img src="https://img.shields.io/github/v/release/sedirk/antigravity-acp-pidesktop?color=blue&label=Release" alt="Release"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-Apache_2.0-blue.svg" alt="License"></a>
   <img src="https://img.shields.io/badge/Platform-Windows_x64-lightgrey.svg" alt="Platform">
-  <img src="https://img.shields.io/badge/PI--Desktop-%3E%3D0.22.0-success.svg" alt="PI-Desktop ≥0.22.0">
+  <img src="https://img.shields.io/badge/PI--Desktop-%3E%3D0.24.0-success.svg" alt="PI-Desktop ≥0.24.0">
   <img src="https://img.shields.io/badge/Thinking-Adaptive-brightgreen.svg" alt="Thinking">
 </p>
 
 ---
 
-**2.4.4（默认运行时 `agy-acp-server 1.5.2`）：** 新增 `pi-bridge_Bash(timeout)` 宿主 `D329` 毫秒折算盲区自动还原与契约提示（自动将 `1000..21600` 盲区内的 `5000`/`10000`/`15000`/`20000` 等毫秒习惯值还原为秒，同时完整保留常规分钟与半小时/整小时长编译秒数，根治脚本异常死循环卡停数小时的问题）；延续 `2.4.3` 原生 `<context_budget>` 与自动恢复机制双版本复用、`2.4.2` 防跨压缩复读与 `TodoWrite` 进度锚定。见[工具栏读数](docs/CONTEXT-METER.md)，`/acp-context` 仍可使用；若在 **PI-Desktop `v0.23.0`** 上希望启用原生底栏单圆环合一及 Sidecar OOM 防卡死增强，可使用 Release 附带的[可选一键宿主补丁](#4-可选pi-desktop-v0230-原生单圆环一键补丁)。
+**2.5.0（最低要求 PI-Desktop `>=0.24.0`，默认运行时 `agy-acp-server 1.5.2`）：** 全面拥抱 PI-Desktop `0.24.0` 正式版——直接消费宿主原生 `contextRequestId` 请求配对与 `getContextUsage().autoCompactAt` 自动压缩线（上游 PR `#2451`），移除面向 `v0.23.0` 的宿主修复补丁及 `<0.24.0` 无 ID 启发式降级代码；输入框右侧水表 1:1 升级为 PI-Desktop 原生同款 SVG 环形进度圈 + 三档水位配色（零补丁、宿主升级不失效），并新增 `0.24.0` 原生会话上下文浮卡（`ui.contextCards`，右上角一键直览网关状态、PI 输入预算/自动压缩线与 ACP 上游实测水位）、`views[].scope: "global"`、`/v1/models` 顶层 `display_name` 补齐（对齐 `#2484`）、`Bash` 超 10 秒自动转后台契约提示（对齐 `#2536`）以及对实验性前台缓存预热（`#2545`）的天然免疫保护。圆环水表说明见[工具栏读数](docs/CONTEXT-METER.md)，`/acp-context` 仍可使用。
 
 ## 📑 目录
 
@@ -28,7 +28,6 @@
   - [1. 安装插件](#1-安装插件)
   - [2. 初始化运行时与一键登录](#2-初始化运行时与一键登录)
   - [3. 在 PI-Desktop 中接入服务](#3-在-pi-desktop-中接入服务)
-  - [4. （可选）PI-Desktop v0.23.0 原生单圆环一键补丁](#4-可选pi-desktop-v0230-原生单圆环一键补丁)
 - [🧠 深度思考与思维链自适应体系](#-深度思考与思维链自适应体系)
   - [支持模型总览](#支持模型总览)
   - [全新 Gemini 4 Neon / Hydrogen 与 xhigh 档位](#全新-gemini-4-neon--hydrogen-与-xhigh-档位)
@@ -104,7 +103,7 @@ flowchart TD
 
 ### 1. 安装插件
 
-1. 前往 [Releases 发布页面](https://github.com/sedirk/antigravity-acp-pidesktop/releases) 下载最新版本的 `.piplug` 安装包（如 `local.antigravity-acp-2.4.4.piplug`）。
+1. 前往 [Releases 发布页面](https://github.com/sedirk/antigravity-acp-pidesktop/releases) 下载最新版本的 `.piplug` 安装包（如 `local.antigravity-acp-2.5.0.piplug`）。
 2. 在 **PI-Desktop** 中打开 **设置** → **插件**。
 3. 点击右上角 **从本地安装**，选择刚下载的 `.piplug` 文件。
 4. 安装完成后，插件后台将自动初始化并在默认端口 `41910` 启动网关服务。
@@ -138,33 +137,12 @@ flowchart TD
 > - **默认上下文：256K（256000 Token）**，GPT-OSS 为 128K（131072 Token）。上游会自行摘要压缩。
 > - **已有 Gemini / Claude 模型**：在「设置 → 模型」将上下文改为 `256000` 并保存。仅刷新列表不会覆盖已保存的窗口。
 
-### 4. （可选）PI-Desktop v0.23.0 原生单圆环一键补丁
+> [!NOTE]
+> **PI-Desktop `0.24.0+` 原生适配说明**：
+> - `v2.5.0` 要求 **PI-Desktop `>=0.24.0`**，无需任何宿主补丁即可完整运行。宿主已原生合入 `contextRequestId` 进程内请求配对与 `getContextUsage().autoCompactAt` 自动压缩线（`#2451`），`v0.23.0` 时代的可选宿主补丁已下线。
+> - 启用 `ui.contextCards` 权限后，对话右上角的**原生会话上下文卡片**会自动展示本会话的网关状态、PI 输入预算估算 / 自动压缩线与 ACP 上游实测水位；输入框右侧水表胶囊同样会在点击明细中展示宿主真实自动压缩线。
+> - 扩展内保留的 `before_provider_request` 只读监听会自动向 `0.24.0` 前台缓存预热（`#2545`）标记不透明前缀钩子，防止有状态 ACP 会话在空闲时被误重放额外轮次。
 
-插件默认**无需任何宿主补丁即可完整运行**（通过输入框工具栏独立胶囊展示预算与上游水位，详见[工具栏读数](docs/CONTEXT-METER.md)）。由于向 PI-Desktop 上游提交的两项最小扩展能力 PR（`#2451` 进程内 `contextRequestId` 请求配对与 `autoCompactAt` 压缩线只读暴露、`#2452` `ctx.ui.setProviderContext` 分子联动校准）尚未合入官方主线，[v2.4.1 Release](https://github.com/sedirk/antigravity-acp-pidesktop/releases/tag/v2.4.1) 额外提供了面向官方 **Windows 版 PI-Desktop `v0.23.0`** 的一键补丁包 **`local-host-patch-0.23.0.zip`**（同时附带完整源码审阅补丁 `pi-desktop-v0.23.0-native-context-minimal.patch`）：
-
-- **补丁效果**：
-  - **原生单圆环合一**：`Antigravity ACP v2.4.1+` 自动检测宿主 `ctx.ui.setProviderContext` 接口，将长工具链期间的上游实测水位经分子联动校准直接写入宿主原生底栏圆环，并自动收起右侧重复胶囊；
-  - **Sidecar 异常退出收敛与堆上限提升**：移植上游 `cb51c4f66` 异常退出状态收敛（当 `agent-sidecar` 发生 OOM 或崩溃时完整结算流式气泡、工具卡片、RACP 轮次与扩展请求，杜绝计时器无限走字卡死），并将 Sidecar V8 堆内存上限由默认 `2048 MB` 提升至 **`4096 MB`**（对齐 Electron 指针压缩 4GB 上限）。
-- **安全与最小影响**：仅校准输入框显示的分子 `budget.tokens` 与圆环百分比，**绝不修改**分母 `budget.hardLimit`、外发 HTTP 请求或 Token 计费账本（内置会话/模型隔离、失败回滚、压缩检查点隔离及 85% 原始文本安全下限）；不使用本插件的其他模型服务体验与官方原版 `v0.23.0` 一致。
-
-#### 一键安装方法
-
-1. 前往 [v2.4.1 Release 页面](https://github.com/sedirk/antigravity-acp-pidesktop/releases/tag/v2.4.1) 下载 **`local-host-patch-0.23.0.zip`**，完整解压到任意本地文件夹（勿直接在压缩包预览窗口内双击运行）。
-2. 先保存或结束 PI-Desktop 中正在执行的对话任务。
-3. 双击运行解压目录中的 **`install-patch.cmd`**：
-   - 脚本会自动定位 `C:\Program Files\PI-Desktop`、`%LOCALAPPDATA%\Programs\PI-Desktop` 或注册表记录的安装目录（若安装在系统目录，会自动弹出 UAC 请求管理员权限）；
-   - 安装前会逐一强校验包内全部 335 个载荷文件的 `SHA256SUMS.txt`，并严格核验目标宿主版本必须为官方 **`0.23.0`**（非 `0.23.0` 版本立即安全中止，不修改任何文件；若本机此前已装过旧版 `0.23.0` 补丁，会自动基于 `.pre-native-context-0.23.0.bak` 原版备份直接覆盖升级）；
-   - 自动备份原版文件为 `*.pre-native-context-0.23.0.bak`，原地合成补丁版 `app.asar` 并同步更新 `PI-Desktop.exe` 的 Electron ASAR Header SHA-256 完整性签名，随后自动重启 PI-Desktop。
-   - 若安装在自定义路径且未被自动识别，可在解压目录打开 PowerShell 指定路径执行：
-     ```powershell
-     powershell -ExecutionPolicy Bypass -File .\install-patch.ps1 -InstallDir "D:\你的路径\PI-Desktop"
-     ```
-4. **插件联动**：若当前电脑已安装 `Antigravity ACP v2.4.0+`，重启后自动启用原生单圆环（强烈建议同步升级至最新 `v2.4.4`；若仍为 `v2.3.9` 也会自动同步兼容桥接脚本）；若在另一台新电脑上首次部署，可直接导入最新 `.piplug` 安装包（或补丁包附带的 `plugin\local.antigravity-acp-2.4.1.piplug`）并开启 `agent.extension` 与 `renderer.extension` 权限。
-
-#### 环境预检与一键无损回滚
-
-- **仅预检不写入**：运行 `powershell -ExecutionPolicy Bypass -File .\install-patch.ps1 -CheckOnly` 可在不改动任何宿主文件的前提下核验版本与文件哈希。
-- **一键恢复原版**：双击运行解压目录中的 **`rollback-patch.cmd`**，即可从 `*.pre-native-context-0.23.0.bak` 备份无损还原至官方原版 `v0.23.0` 并自动重启（后续升级官方 `0.24.0+` 新版时，直接覆盖安装官方安装包或先双击一次 `rollback-patch.cmd` 均可）。
 ---
 
 ## 🧠 深度思考与思维链自适应体系

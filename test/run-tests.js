@@ -3136,6 +3136,65 @@ async function main() {
     }
   });
 
+  await suite('0.24.0 适配：manifest、display_name、Bash 10s 契约与 contextCards', async () => {
+    assert.strictEqual(manifest.version, '2.5.0');
+    assert.strictEqual(manifest.engines && manifest.engines.piDesktop, '>=0.24.0');
+    assert.ok(manifest.permissions.includes('ui.contextCards'));
+    assert.deepStrictEqual(manifest.contributes.agentExtensions, ['agent/budget-status-250.mjs']);
+    assert.ok(fs.existsSync(path.join(root, 'agent/budget-status-250.mjs')));
+    assert.ok(!fs.existsSync(path.join(root, 'agent/budget-status-241.mjs')), '已下线的旧扩展入口 241 不应残留');
+    assert.strictEqual(manifest.contributes.views[0].scope, 'global');
+    const card = manifest.contributes.contextCards[0];
+    assert.strictEqual(card.id, 'antigravity-acp-status');
+    assert.strictEqual(card.onAction, 'open_config');
+    assert.ok(card.title && card.title.en && card.title['zh-CN']);
+
+    const rt = new AcpRuntime({
+      getConfig: () => ({ ...configLib.DEFAULTS, virtualModels: true, exposeVariantModels: true }),
+      log: () => {},
+    });
+    rt.catalog = {
+      raw: [],
+      groups: new Map([
+        ['gemini-3.1-pro', {
+          base: 'gemini-3.1-pro',
+          displayName: 'Gemini 3.1 Pro (High)',
+          names: ['Gemini 3.1 Pro (High)'],
+          levels: new Map([['high', 'gemini-3.1-pro-high']]),
+          defaultId: 'gemini-3.1-pro-high',
+        }],
+      ]),
+      byId: new Map(),
+    };
+    rt.discover = async () => rt.catalog;
+    const listed = await rt.modelsForApi();
+    const baseEntry = listed.find((m) => m.id === 'gemini-3.1-pro');
+    const variantEntry = listed.find((m) => m.id === 'gemini-3.1-pro-high');
+    assert.strictEqual(baseEntry.display_name, 'Gemini 3.1 Pro');
+    assert.strictEqual(variantEntry.display_name, 'gemini-3.1-pro-high');
+
+    const sigText = bridgeLib.summarizeToolSignatures(bridgeLib.projectTools([
+      { type: 'function', function: { name: 'Bash', parameters: { type: 'object', required: ['command'], properties: { command: { type: 'string' }, timeout: { type: 'number' } } } } },
+    ]));
+    assert.ok(sigText.includes('超 10 秒可自动转后台') && sigText.includes('TaskWait'));
+
+    const mainMod = require(path.join(root, 'main.js'));
+    assert.strictEqual(typeof mainMod.onContextCardItems, 'function');
+    assert.strictEqual(typeof mainMod.onContextCardAction, 'function');
+    assert.deepStrictEqual(mainMod.onContextCardItems({ id: 'other-card', sessionId: 's1', locale: 'zh-CN' }), []);
+    const zhRows = mainMod.onContextCardItems({ id: 'antigravity-acp-status', sessionId: 's1', locale: 'zh-CN' });
+    const enRows = mainMod.onContextCardItems({ id: 'antigravity-acp-status', sessionId: 's1', locale: 'en' });
+    assert.ok(Array.isArray(zhRows) && zhRows.length >= 1);
+    assert.ok(Array.isArray(enRows) && enRows.length >= 1);
+    for (const row of [...zhRows, ...enRows]) {
+      assert.ok(/^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/.test(row.id));
+      assert.ok(typeof row.title === 'string' && row.title.trim().length > 0 && Buffer.byteLength(row.title, 'utf8') <= 256);
+      if ('detail' in row) assert.ok(typeof row.detail === 'string' && Buffer.byteLength(row.detail, 'utf8') <= 1024);
+      if ('status' in row) assert.ok(['running', 'completed', 'failed', 'idle'].includes(row.status));
+      if ('onSelect' in row) assert.ok(/^[A-Za-z][A-Za-z0-9_-]{0,63}$/.test(row.onSelect));
+    }
+  });
+
   const failed = results.filter((r) => !r.ok);
   console.log(`\n结果: ${results.length - failed.length}/${results.length} 通过`);
   if (failed.length > 0) process.exit(1);

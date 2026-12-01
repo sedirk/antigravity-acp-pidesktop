@@ -1,5 +1,13 @@
 # 变更记录
 
+## 2.5.0
+
+- **全面拥抱 PI-Desktop `0.24.0` 正式版（最低宿主版本提升至 `>=0.24.0`）**：
+  - **下线 `v0.23.0` 宿主修复补丁与 `<0.24.0` 启发式降级代码（`agent/budget-status-250.mjs`）**：基于 `0.24.0` 原生合入的 PR `#2451`（进程内 `contextRequestId` 与 `getContextUsage().autoCompactAt`），彻底移除 `plainHeaders` / `plainOverlap` / `retirePlain` / `recoverAt` / `proving` 老宿主无 ID 启发式降级逻辑以及已下线的 `v0.23.0` 补丁专用 `setProviderContext` 死分支；扩展入口切换至 `agent/budget-status-250.mjs` 实现版本热隔离，同时清理 README 与文档中的 `v0.23.0` 一键宿主补丁指引。
+  - **原生同款输入框 SVG 圆环 + `autoCompactAt` 自动压缩线（`lib/meter-store.js` + `renderer/context-meter.mjs`）**：水表管道完整透传 `0.24.0` 原生 `autoCompactAt`（正整数阈值或 `null` 关闭态）；输入框右侧插件插槽从文字胶囊全面升级为 1:1 对齐 PI-Desktop 原生 `ContextUsageInspector` 样式的 SVG 环形进度圈 + 百分比（支持绿/黄/红三档水位色、达到自动压缩线预警与窄屏紧凑折叠，零宿主补丁、升级永不失效），点击圆环即可在明细中查看宿主真实自动压缩线与 ACP 上游实测水位，同时 `/acp-context` 继续实时读取展示。
+  - **接入 `0.24.0` 原生会话上下文浮卡与全局视图作用域（`manifest.json` + `main.js`，对齐 PR `#2648` / `#2650`）**：新增 `ui.contextCards` 权限与 `antigravity-acp-status` 数据型上下文卡片（导出 `onContextCardItems` / `onContextCardAction`），在对话右上角原生浮卡中按当前 `sessionId` 严格隔离展示网关运行态、PI 输入预算 / 自动压缩线与 ACP 上游实测水位，点选直达配置面板；右边栏配置视图显式声明 `scope: "global"`。
+  - **补漏模型发现与运行时协同（`lib/core.js` + `lib/bridge.js` + `agent/budget-status-250.mjs`）**：`/v1/models` 补齐顶层 `display_name` 对齐 `0.24.0` PR `#2484` OpenAI 模型列表解析；同步 `pi-bridge_Bash` 契约提醒以反映 `0.24.0` PR `#2536` 本地常规 Bash 超 10 秒自动转后台返回 `job` 的行为（继续保留宿主 `D329` 毫秒折算盲区保护）；显式保留 `before_provider_request` 只读监听以向 `0.24.0` PR `#2545` 前台缓存预热声明不透明前缀钩子，保护有状态 ACP 会话不被空闲预热误插额外轮次。
+
 ## 2.4.4
 
 - **修补宿主 `Bash(timeout)` `D329` 毫秒折算盲区与契约防呆（防止脚本死循环卡停数小时）**：

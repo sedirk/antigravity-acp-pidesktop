@@ -36,3 +36,33 @@ test('custom endpoint UUID modelChanged clears old sample, blocks pre-switch tur
   a.equal(s.accept(msg(E,1,{providerId:'custom',modelId:'model-b',sampledAt:now,turnAt:now})),false);
   a.equal(s.accept(msg(E,1,{providerId:'extension-agent:demo',modelId:'model-b',sampledAt:now,turnAt:now})),true);
 });
+test('0.24.0 autoCompactAt passthrough/validation and meterService.peekSession',async()=>{
+  const s=createStore(r=>src.get(r),()=>t0);
+  a.equal(s.accept(msg(A,1,{budget:{tokens:120,limit:1000,autoCompactAt:850}})),true);
+  a.deepEqual(s.read('pi-one').budget,{tokens:120,limit:1000,autoCompactAt:850});
+  a.equal(s.accept(msg(A,2,{budget:{tokens:125,limit:1000,autoCompactAt:null}})),true);
+  a.deepEqual(s.read('pi-one').budget,{tokens:125,limit:1000,autoCompactAt:null});
+  // invalid autoCompactAt drops budget instead of failing or corrupting the field
+  a.equal(s.accept(msg(A,3,{budget:{tokens:130,limit:1000,autoCompactAt:0}})),true);
+  a.equal(s.read('pi-one').budget,undefined);
+  a.equal(s.accept(msg(A,4,{budget:{tokens:130,limit:1000,autoCompactAt:-5}})),true);
+  a.equal(s.read('pi-one').budget,undefined);
+
+  const d=fs.mkdtempSync(p.join(os.tmpdir(),'pi-meter-peek-'));
+  const gw={meterReceipt:r=>src.get(r)};
+  const svc=meterService(gw,()=>Promise.resolve({sessionId:'other'}),d);
+  const pub=publisher(d);
+  try{
+    a.ok(await svc.ready);
+    pub(msg(A,1,{budget:{tokens:400,limit:2000,autoCompactAt:1600}}));
+    const sample=await poll(()=>svc.peekSession('pi-one'));
+    a.deepEqual(sample.budget,{tokens:400,limit:2000,autoCompactAt:1600});
+    a.equal(svc.peekSession(''),null);
+    a.equal(svc.peekSession('unknown-session'),null);
+  }finally{
+    svc.close();
+    a.equal(svc.peekSession('pi-one'),null);
+    await wait(30);
+    fs.rmSync(d,{recursive:true,force:true});
+  }
+});

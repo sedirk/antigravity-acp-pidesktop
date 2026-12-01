@@ -770,13 +770,140 @@ async function onPanelInvoke(channel, payload) {
   }
   throw Object.assign(new Error(`未知的面板通道: ${channel}`), { code: 'UNSUPPORTED' });
 }
+// ---------------------------------------------------------------- 0.24.0 原生会话上下文卡片
+
+const CONTEXT_CARD_ID = 'antigravity-acp-status';
+
+function isZhLocale(locale) {
+  return !locale || /^zh\b/i.test(String(locale));
+}
+
+function formatCardCount(n, zh) {
+  return Number(n).toLocaleString(zh ? 'zh-CN' : 'en-US');
+}
+
+function clampCardText(value, maxBytes) {
+  const clean = String(value || '').replace(/[\x00-\x1f\x7f]+/g, ' ').trim();
+  if (Buffer.byteLength(clean, 'utf8') <= maxBytes) return clean;
+  let out = clean;
+  while (out.length > 1 && Buffer.byteLength(`${out}…`, 'utf8') > maxBytes) {
+    out = out.slice(0, -1);
+  }
+  return `${out}…`;
+}
+
+function onContextCardItems(input) {
+  if (!input || input.id !== CONTEXT_CARD_ID) return [];
+  const zh = isZhLocale(input.locale);
+  const rows = [];
+  const rt = runtimeStatus();
+  const auth = authStatus();
+  const gwPort = gateway ? gateway.port() : (config && config.port) || 0;
+  const acpSt = acp ? acp.status() : null;
+  const sessionCount = gateway ? gateway.listSessions().length : 0;
+
+  if (!rt.installed) {
+    rows.push({
+      id: 'gateway',
+      title: zh ? 'ACP 运行时未安装' : 'ACP runtime not installed',
+      detail: zh ? `点击打开配置面板下载官方运行时 v${RUNTIME.version}` : `Open config panel to install runtime v${RUNTIME.version}`,
+      status: 'failed',
+      onSelect: 'open_config',
+    });
+  } else if (!auth.loggedIn) {
+    rows.push({
+      id: 'gateway',
+      title: zh ? '等待登录 Google 账号' : 'Google sign-in required',
+      detail: zh ? `网关端口 ${gwPort || '未启动'} · 点击打开配置面板完成授权` : `Gateway port ${gwPort || 'stopped'} · Open config panel to sign in`,
+      status: 'idle',
+      onSelect: 'open_config',
+    });
+  } else if (gateway) {
+    const readyText = acpSt && acpSt.ready ? (zh ? '运行时就绪' : 'Runtime ready') : (zh ? '按需唤醒' : 'On-demand');
+    rows.push({
+      id: 'gateway',
+      title: zh ? `网关运行中 :${gwPort}` : `Gateway active :${gwPort}`,
+      detail: zh
+        ? `${readyText} · 活跃会话 ${sessionCount} · v${rt.installedVersion || RUNTIME.version}`
+        : `${readyText} · ${sessionCount} active session(s) · v${rt.installedVersion || RUNTIME.version}`,
+      status: acpSt && acpSt.ready ? 'completed' : 'idle',
+      onSelect: 'open_config',
+    });
+  } else {
+    rows.push({
+      id: 'gateway',
+      title: zh ? '网关未启动' : 'Gateway stopped',
+      detail: zh ? '点击打开配置面板检查服务状态' : 'Open config panel to inspect service status',
+      status: 'idle',
+      onSelect: 'open_config',
+    });
+  }
+
+  const sample = contextMeter && typeof input.sessionId === 'string'
+    ? contextMeter.peekSession(input.sessionId)
+    : null;
+  if (sample) {
+    if (sample.budget) {
+      const { tokens, limit, autoCompactAt } = sample.budget;
+      const pct = Math.round((100 * tokens) / limit);
+      const compactPart = autoCompactAt === null
+        ? (zh ? '自动压缩已关闭' : 'Auto-compact off')
+        : Number.isSafeInteger(autoCompactAt) && autoCompactAt > 0
+          ? (zh ? `自动压缩线 ${formatCardCount(autoCompactAt, true)}` : `Auto-compact at ${formatCardCount(autoCompactAt, false)}`)
+          : '';
+      const detailParts = [
+        `${formatCardCount(tokens, zh)} / ${formatCardCount(limit, zh)} tokens`,
+        compactPart,
+        sample.modelId,
+      ].filter(Boolean);
+      rows.push({
+        id: 'pi-budget',
+        title: zh ? `PI 输入预算估算 · ${pct}%` : `PI budget estimate · ${pct}%`,
+        detail: detailParts.join(' · '),
+        status: (Number.isSafeInteger(autoCompactAt) && tokens >= autoCompactAt) ? 'running' : 'completed',
+        onSelect: 'open_config',
+      });
+    }
+    if (sample.upstream) {
+      const { used, size } = sample.upstream;
+      const ratioText = size
+        ? `${formatCardCount(used, zh)} / ${formatCardCount(size, zh)} tokens`
+        : `${formatCardCount(used, zh)} tokens`;
+      rows.push({
+        id: 'acp-upstream',
+        title: zh ? `ACP 上游实测水位` : `ACP upstream context`,
+        detail: `${ratioText} · ${sample.modelId}`,
+        status: 'completed',
+        onSelect: 'open_config',
+      });
+    }
+  }
+
+  return rows.map((row) => ({
+    id: row.id,
+    title: clampCardText(row.title, 256),
+    ...(row.detail ? { detail: clampCardText(row.detail, 1024) } : {}),
+    ...(row.status ? { status: row.status } : {}),
+    ...(row.onSelect ? { onSelect: row.onSelect } : {}),
+  }));
+}
+
+async function onContextCardAction(input) {
+  if (!input || input.id !== CONTEXT_CARD_ID) return;
+  if (input.action === 'open_config') {
+    if (pi && pi.ui && typeof pi.ui.openPanel === 'function') {
+      await pi.ui.openPanel({ title: 'Antigravity ACP · 配置' });
+    }
+  }
+}
 
 // ---------------------------------------------------------------- 生命周期
 
 module.exports = {
   onPanelInvoke,
+  onContextCardItems,
+  onContextCardAction,
   async onRendererCall(method, args) { return contextMeter ? contextMeter.read(method, args) : null; },
-
   async onLoad() {
     pi = globalThis.pi;
     if (!pi) throw new Error('宿主 plugin API 不可用：onLoad 之前应当存在全局 pi');

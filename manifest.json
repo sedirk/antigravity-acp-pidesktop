@@ -2,8 +2,8 @@
   "schemaVersion": 1,
   "id": "local.antigravity-acp",
   "name": "Antigravity ACP 网关",
-  "version": "2.4.4",
-  "description": "把 Google 官方 Antigravity ACP 运行时（agy_acp_server.exe）包装成 OpenAI 兼容的本地网关：不抓取 token、不逆向私有接口，凭据由官方二进制自己保管。提供 /v1/chat/completions 与 /v1/responses（含流式），支持文本 + 图片 + PDF、虚拟模型 + reasoning_effort、agent 自带工具（联网搜索／读文件／跑命令，权限默认不额外设防）、工具回交（宿主工具直连）、跨重启 session/load 会话恢复、工作目录默认跟随 PI-Desktop 当前项目、会话 close/resume 与空闲回收、断开即取消、用量账本。原生支持前缀缓存对齐（Prefix Cache Alignment），大幅提升云端 KV Cache 命中率并降低 TTFT 延迟。支持右边栏视图与一键登录 Google 调起浏览器授权。",
+  "version": "2.5.0",
+  "description": "把 Google 官方 Antigravity ACP 运行时（agy_acp_server.exe）包装成 OpenAI 兼容的本地网关：不抓取 token、不逆向私有接口，凭据由官方二进制自己保管。全面适配 PI-Desktop 0.24.0+（原生 contextRequestId 请求配对与 autoCompactAt 压缩线展示、原生会话上下文浮卡、模型显示名与窗口发现对齐、前台缓存预热安全免疫），提供 /v1/chat/completions 与 /v1/responses（含流式），支持文本 + 图片 + PDF、虚拟模型 + reasoning_effort、工具回交（宿主工具直连）、跨重启 session/load 会话恢复、前缀缓存对齐与用量账本。",
   "main": "main.js",
   "renderer": "renderer/context-meter.mjs",
   "rendererActions": ["plugin.call"],
@@ -13,20 +13,21 @@
     "agent.extension",
     "renderer.extension",
     "ui.panel",
-    "ui.view"
+    "ui.view",
+    "ui.contextCards"
   ],
   "ui": {
     "panel": "renderer/config.html",
     "title": "Antigravity ACP · 配置"
   },
   "engines": {
-    "piDesktop": ">=0.22.0"
+    "piDesktop": ">=0.24.0"
   },
   "activationEvents": [
     "onStartup"
   ],
   "contributes": {
-    "agentExtensions": ["agent/budget-status-241.mjs"],
+    "agentExtensions": ["agent/budget-status-250.mjs"],
     "services": [
       {
         "id": "antigravity-acp-gateway",
@@ -38,7 +39,20 @@
         "id": "antigravity-panel",
         "title": "Antigravity ACP · 配置",
         "entry": "renderer/config.html",
-        "icon": "sparkles"
+        "icon": "sparkles",
+        "scope": "global"
+      }
+    ],
+    "contextCards": [
+      {
+        "id": "antigravity-acp-status",
+        "title": {
+          "en": "Antigravity ACP",
+          "zh-CN": "Antigravity ACP"
+        },
+        "previewCount": 4,
+        "order": 40,
+        "onAction": "open_config"
       }
     ],
     "commands": [

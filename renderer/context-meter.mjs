@@ -1,4 +1,4 @@
-// PI 0.22 renderer extension. Keep this entry self-contained for blob loaders.
+// PI-Desktop >=0.24.0 renderer extension. Keep this entry self-contained for blob loaders.
 import { createElement as h, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import { createPortal } from 'react-dom';
 
@@ -17,13 +17,18 @@ function readSample(value, sessionId, now) {
   if (!record(value) || value.version !== 1 || value.sessionId !== sessionId) return null;
   const { sampledAt, expiresAt, phase, providerId, modelId, budget, upstream } = value;
   if (phase !== 'sample' || !fresh(sampledAt, expiresAt, now) || !identifier(providerId) || !identifier(modelId)) return null;
-  if (budget !== undefined && (!record(budget) || !count(budget.tokens) || !positive(budget.limit))) return null;
+  const autoCompactValid = budget?.autoCompactAt === undefined || budget?.autoCompactAt === null || positive(budget?.autoCompactAt);
+  if (budget !== undefined && (!record(budget) || !count(budget.tokens) || !positive(budget.limit) || !autoCompactValid)) return null;
   if (upstream !== undefined && (!record(upstream) || !count(upstream.used)
     || (upstream.size !== undefined && !positive(upstream.size)))) return null;
   if (budget === undefined && upstream === undefined) return null;
   return {
     sampledAt, expiresAt, providerId, modelId,
-    budget: budget && { tokens: budget.tokens, limit: budget.limit },
+    budget: budget && {
+      tokens: budget.tokens,
+      limit: budget.limit,
+      ...(budget.autoCompactAt !== undefined ? { autoCompactAt: budget.autoCompactAt } : {}),
+    },
     upstream: upstream && { used: upstream.used, size: upstream.size },
   };
 }
@@ -32,6 +37,7 @@ function sameSample(a, b) {
   return a === b || Boolean(a && b && a.sampledAt === b.sampledAt && a.expiresAt === b.expiresAt
     && a.providerId === b.providerId && a.modelId === b.modelId
     && a.budget?.tokens === b.budget?.tokens && a.budget?.limit === b.budget?.limit
+    && a.budget?.autoCompactAt === b.budget?.autoCompactAt
     && a.upstream?.used === b.upstream?.used && a.upstream?.size === b.upstream?.size);
 }
 
@@ -211,15 +217,17 @@ function monitor(pi, witnesses, anchor, view) {
 const COPY = {
   en: {
     last: 'Last', estimate: 'PI budget est.', short: 'Last PI est.', title: 'PI input budget estimate',
-    source: 'Latest ACP request', description: 'Sample from the last ACP request on the named model. Not a live draft count, compaction trigger, standard usage, or bill.',
+    source: 'Latest ACP request', description: 'Sample from the last ACP request on the named model. Not a live draft count, standard usage, or bill.',
     model: 'Sampled model', at: 'Budget sampled at', budget: 'Est. input / hard input limit',
+    autoCompact: 'Auto-compact at', autoCompactOff: 'Disabled',
     upstream: 'ACP context (as reported)', used: 'Occupied', size: 'Window size',
     unknown: 'Not reported', close: 'Close details', tokens: 'tokens',
   },
   zh: {
     last: '最近', estimate: 'PI 预算估算', short: '最近 PI 估算', title: 'PI 输入预算估算',
-    source: '最近 ACP 请求', description: '对应下方模型最近一次 ACP 请求的采样，不随草稿逐字计数。不是压缩触发线、标准用量或计费数据。',
+    source: '最近 ACP 请求', description: '对应下方模型最近一次 ACP 请求的采样，不随草稿逐字计数；不是标准用量或计费数据。',
     model: '采样模型', at: '预算采样时间', budget: '输入估算 / 输入硬限额',
+    autoCompact: '宿主自动压缩线', autoCompactOff: '已关闭',
     upstream: 'ACP 水位（上游实报）', used: '已占用', size: '窗口大小',
     unknown: '未报告', close: '关闭明细', tokens: 'tokens',
   },
@@ -227,6 +235,9 @@ const COPY = {
 const NUMBERS = { en: new Intl.NumberFormat('en'), zh: new Intl.NumberFormat('zh-CN') };
 const dateOptions = { year: 'numeric', month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit', second: '2-digit', timeZoneName: 'short' };
 const DATES = { en: new Intl.DateTimeFormat('en', dateOptions), zh: new Intl.DateTimeFormat('zh-CN', dateOptions) };
+
+const RING_RADIUS = 9;
+const RING_CIRCUMFERENCE = 2 * Math.PI * RING_RADIUS;
 
 function percent({ tokens, limit }, number) {
   const denominator = BigInt(limit);
@@ -236,6 +247,26 @@ function percent({ tokens, limit }, number) {
   return `${number.format(rounded)}%`;
 }
 
+function ringMetrics(sample) {
+  const num = sample.budget ? sample.budget.tokens : sample.upstream?.size ? sample.upstream.used : null;
+  const den = sample.budget ? sample.budget.limit : sample.upstream?.size ?? null;
+  if (num === null || !den) return { fillRatio: 0, level: 'comfortable' };
+  const rawRatio = num / den;
+  const fillRatio = Math.max(0, Math.min(1, rawRatio));
+  const remainingPercent = Math.max(0, 100 - rawRatio * 100);
+  const atCompact = Boolean(
+    sample.budget
+    && Number.isSafeInteger(sample.budget.autoCompactAt)
+    && sample.budget.autoCompactAt > 0
+    && sample.budget.tokens >= sample.budget.autoCompactAt,
+  );
+  const level = (remainingPercent <= 10 || atCompact)
+    ? 'critical'
+    : remainingPercent <= 25
+      ? 'warning'
+      : 'comfortable';
+  return { fillRatio, level };
+}
 function Details({ anchor, panel, panelId, titleId, sample, copy, lang, ratio, close }) {
   useLayoutEffect(() => {
     const element = panel.current;
@@ -289,7 +320,10 @@ function Details({ anchor, panel, panelId, titleId, sample, copy, lang, ratio, c
         h('h3', null, copy.budget),
         h('p', { className: 'acp-meter-counts' }, sample.budget
           ? `${num.format(sample.budget.tokens)} / ${num.format(sample.budget.limit)} ${copy.tokens}` : copy.unknown),
-        ratio && h('span', { className: 'acp-meter-ratio' }, ratio)),
+        ratio && h('span', { className: 'acp-meter-ratio' }, ratio),
+        sample.budget && sample.budget.autoCompactAt !== undefined && h('dl', { className: 'acp-meter-grid', style: { marginTop: '4px' } },
+          h('dt', null, copy.autoCompact),
+          h('dd', null, sample.budget.autoCompactAt === null ? copy.autoCompactOff : countText(sample.budget.autoCompactAt)))),
       h('div', { className: 'acp-meter-raw' },
         h('h3', null, copy.upstream),
         h('dl', { className: 'acp-meter-grid' },
@@ -299,7 +333,12 @@ function Details({ anchor, panel, panelId, titleId, sample, copy, lang, ratio, c
 
 function Chip({ pi, sample, lang }) {
   const copy = COPY[lang];
-  const ratio = sample.budget ? percent(sample.budget, NUMBERS[lang]) : null;
+  const ratio = sample.budget
+    ? percent(sample.budget, NUMBERS[lang])
+    : sample.upstream?.size
+      ? percent({ tokens: sample.upstream.used, limit: sample.upstream.size }, NUMBERS[lang])
+      : null;
+  const { fillRatio, level } = ringMetrics(sample);
   const anchor = useRef(null);
   const panel = useRef(null);
   const [layer, setLayer] = useState(null);
@@ -329,13 +368,18 @@ function Chip({ pi, sample, lang }) {
     };
   }, [layer]);
   const label = `${copy.source} · ${copy.title}: ${ratio ?? copy.unknown}`;
-  return h('span', { className: 'acp-meter-inner', onKeyDown: (event) => {
-    if (event.key === 'Escape' && layer) {
-      event.preventDefault();
-      event.stopPropagation();
-      dismiss(true);
-    }
-  } },
+  return h('span', {
+    className: 'acp-meter-inner',
+    'data-level': level,
+    'data-open': layer ? 'true' : 'false',
+    onKeyDown: (event) => {
+      if (event.key === 'Escape' && layer) {
+        event.preventDefault();
+        event.stopPropagation();
+        dismiss(true);
+      }
+    },
+  },
     h('button', {
       type: 'button', className: 'acp-meter-chip', ref: anchor, title: label, 'aria-label': label,
       'aria-haspopup': 'dialog', 'aria-expanded': Boolean(layer), 'aria-controls': layer ? panelId : undefined,
@@ -347,10 +391,19 @@ function Chip({ pi, sample, lang }) {
         }
       },
     }, [
-      h('span', { key: 'caption', className: 'acp-meter-caption', 'aria-hidden': true },
-        h('span', { className: 'acp-meter-full' },
-          h('span', { className: 'acp-meter-last' }, `${copy.last} · `), copy.estimate),
-        h('span', { className: 'acp-meter-short' }, copy.short)),
+      h('svg', { key: 'ring', className: 'acp-meter-ring', viewBox: '0 0 24 24', 'aria-hidden': true }, [
+        h('circle', { key: 'track', className: 'acp-meter-ring-track', cx: '12', cy: '12', r: RING_RADIUS }),
+        h('circle', {
+          key: 'progress',
+          className: 'acp-meter-ring-progress',
+          cx: '12',
+          cy: '12',
+          r: RING_RADIUS,
+          strokeDasharray: RING_CIRCUMFERENCE,
+          strokeDashoffset: RING_CIRCUMFERENCE * (1 - fillRatio),
+          style: fillRatio <= 0 ? { opacity: 0 } : undefined,
+        }),
+      ]),
       h('span', { key: 'value', className: 'acp-meter-value', 'aria-hidden': true }, ratio ?? '—'),
     ]),
     layer && createPortal(h(Details, { anchor, panel, panelId, titleId, sample, copy, lang, ratio, close: dismiss }), layer.element));
@@ -383,43 +436,66 @@ export function onLoad(pi) {
 
 const STYLE = `
 .acp-meter-witness { position: absolute; width: 0; height: 0; pointer-events: none; }
-.acp-meter-anchor, .acp-meter-inner { display: inline-flex; min-inline-size: 0; }
+.acp-meter-anchor { display: inline-flex; align-items: center; min-inline-size: 0; }
+.acp-meter-inner {
+  display: inline-flex; align-items: center; position: relative; min-inline-size: 0;
+  color: var(--ds-accent, Highlight);
+}
+.acp-meter-inner[data-level="warning"] { color: var(--ds-warning, #d97706); }
+.acp-meter-inner[data-level="critical"] { color: var(--ds-error, #dc2626); }
 /* Decorate only our own node. A cold switch leaves the previous transcript
    mounted and readable; stock marks that surface aria-busy until commit. */
 .acp-meter-anchor:where([aria-busy="true"] *) { visibility: hidden; }
+/* Mirror PI-Desktop 0.24.0 native ContextUsageInspector ring trigger styling. */
 .acp-meter-chip {
-  display: inline-flex; align-items: center; gap: 5px; min-inline-size: 0; max-inline-size: 100%;
-  block-size: 27px; padding: 0 7px; border: 1px solid var(--ds-border-default, GrayText);
-  border-radius: var(--radius-sm, 6px); background: transparent;
-  color: var(--ds-text-primary, CanvasText); font: inherit; font-size: 11px; line-height: 1;
-  white-space: nowrap; cursor: pointer; -webkit-app-region: no-drag;
+  display: inline-flex; align-items: center; gap: 6px; min-height: 28px;
+  padding: 3px 8px 3px 5px; border: 0; border-radius: var(--radius-full, 9999px);
+  background: transparent; color: currentColor; font: inherit;
+  line-height: var(--leading-compact, 1.2); cursor: pointer; -webkit-app-region: no-drag;
+  transition: background var(--motion-duration-fast, 120ms) var(--motion-ease-out, ease-out),
+    color var(--motion-duration-fast, 120ms) var(--motion-ease-out, ease-out);
 }
-.acp-meter-chip:hover, .acp-meter-chip[aria-expanded="true"], .acp-meter-close:hover {
-  background: var(--ds-bg-hover, color-mix(in srgb, CanvasText 10%, Canvas));
+.acp-meter-chip:hover { background: var(--ds-bg-hover, color-mix(in srgb, currentColor 8%, transparent)); }
+.acp-meter-inner[data-open="true"] .acp-meter-chip { background: var(--ds-bg-hover, color-mix(in srgb, currentColor 12%, transparent)); }
+@supports (color: color-mix(in lab, red, red)) {
+  .acp-meter-chip:hover { background: color-mix(in oklab, currentColor 8%, transparent); }
+  .acp-meter-inner[data-open="true"] .acp-meter-chip { background: color-mix(in oklab, currentColor 12%, transparent); }
+  .acp-meter-chip:focus-visible { outline: 2px solid color-mix(in oklab, currentColor 54%, transparent); outline-offset: 2px; }
 }
-.acp-meter-chip:focus-visible, .acp-meter-close:focus-visible, .acp-meter-panel:focus-visible {
-  outline: 2px solid var(--ds-accent, Highlight); outline-offset: -2px;
+.acp-meter-chip:focus-visible { outline: 2px solid currentColor; outline-offset: 2px; }
+.acp-meter-close:hover { background: var(--ds-bg-hover, color-mix(in srgb, CanvasText 10%, Canvas)); }
+.acp-meter-close:focus-visible, .acp-meter-panel:focus-visible { outline: 2px solid var(--ds-accent, Highlight); outline-offset: -2px; }
+.acp-meter-ring { width: 17px; height: 17px; flex: 0 0 auto; overflow: visible; transform: rotate(-90deg); }
+.acp-meter-ring-track, .acp-meter-ring-progress { fill: none; stroke-width: 2.5px; }
+.acp-meter-ring-track { stroke: var(--ds-border-default, GrayText); }
+@supports (color: color-mix(in lab, red, red)) {
+  .acp-meter-ring-track { stroke: color-mix(in oklab, var(--ds-text-primary) 14%, transparent); }
 }
-.acp-meter-caption, .acp-meter-value { min-inline-size: 0; overflow: hidden; text-overflow: ellipsis; }
-.acp-meter-last { color: var(--ds-text-secondary, CanvasText); }
-.acp-meter-value { font-variant-numeric: tabular-nums; font-weight: 650; flex: 0 1 auto; }
-.acp-meter-short { display: none; }
-@container composer-stack (max-width: 650px) {
-  .acp-meter-full { display: none; }
-  .acp-meter-short { display: inline; }
-  .acp-meter-chip { padding-inline: 4px; gap: 3px; }
+.acp-meter-ring-progress {
+  stroke: currentColor; stroke-linecap: round;
+  transition: stroke-dashoffset var(--motion-duration-normal, 200ms) var(--motion-ease-out, ease-out);
 }
-/* Give native controls priority. At 451–551px stock still shows model text
-   and the native ring readout; at 450px it collapses those to icons, and at 360px further compacts toolbar chrome. */
-@container composer-stack (width < 360px) or (450px < width < 552px) {
+.acp-meter-value {
+  color: currentColor; font-size: var(--text-xs, 12px);
+  font-weight: var(--font-weight-semibold, 600); line-height: var(--leading-compact, 1.2);
+  font-variant-numeric: tabular-nums; white-space: nowrap;
+}
+@media (prefers-reduced-motion: reduce) {
+  .acp-meter-ring-progress, .acp-meter-chip { transition: none; }
+}
+@container composer-stack (max-width: 450px) {
+  .acp-meter-chip { gap: 0; padding-inline: 3px; }
+  .acp-meter-value { display: none; }
+}
+@container composer-stack (width < 320px) {
   .acp-meter-anchor { display: none; }
 }
 .acp-meter-panel {
   position: fixed; box-sizing: border-box; overflow: auto; overscroll-behavior: contain;
-  padding: 12px; border: 1px solid var(--ds-border-default, GrayText); border-radius: var(--radius-md, 9px);
-  background: var(--ds-bg-elevated, Canvas); color: var(--ds-text-primary, CanvasText);
+  padding: 16px; border: 1px solid var(--ds-border-default, GrayText); border-radius: var(--radius-md-plus, 12px);
+  background: var(--ds-bg-elevated-opaque, var(--ds-bg-elevated, Canvas)); color: var(--ds-text-primary, CanvasText);
   box-shadow: var(--ds-shadow-dialog, 0 8px 28px #0004);
-  font-size: 12px; line-height: 1.5; overflow-wrap: anywhere; -webkit-app-region: no-drag;
+  font-size: var(--text-xs, 12px); line-height: var(--leading-body, 1.5); overflow-wrap: anywhere; -webkit-app-region: no-drag;
 }
 .acp-meter-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 8px; }
 .acp-meter-kicker, .acp-meter-note, .acp-meter-grid dt { color: var(--ds-text-secondary, CanvasText); }
