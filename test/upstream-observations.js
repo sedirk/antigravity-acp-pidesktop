@@ -420,7 +420,17 @@ for (const api of ['chat', 'responses']) {
         const raw2 = await leg2.text();
         assert.match(raw2, /retry answer/);
         await assertReport(h, api, leg2, raw2, sample);
-        assertUnsplitUsageUnavailable(api, raw2, true, count);
+        if (salvage) {
+          const u = wireUsages(api, raw2, true).at(-1);
+          assert.equal(u.usage_status, 'watermark_terminal');
+          assert.equal(u.estimated, false);
+          assert.equal(api === 'responses' ? u.input_tokens : u.prompt_tokens, 333);
+          assert.equal(api === 'responses' ? u.output_tokens : u.completion_tokens, 0);
+          assert.equal(u.total_tokens, 333);
+          assert.deepEqual(u.acp_turn_usage, { scope: 'prompt_aggregate', prompt_count: count, ...officialUsage });
+        } else {
+          assertUnsplitUsageUnavailable(api, raw2, true, count);
+        }
         assert.deepEqual((await readContext(h.port, receiptOf(leg1))).body, finished(first));
         const sid = h.prompts[0].sessionId;
         assert.equal(h.prompts.length, count);

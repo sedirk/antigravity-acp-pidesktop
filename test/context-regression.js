@@ -225,9 +225,10 @@ test('bridged tool usage includes observed thought and arguments without rebilli
     assert.ok(first.usage.context_used>=256844);
     const call=first.output.find(x=>x.type==='function_call');assert.ok(call);
     const final=await send([user('read a fixture'),call,{type:'function_call_output',call_id:call.call_id,output:'fixture content'}]);
-    assert.equal(final.usage.usage_status,'unavailable');
-    assert.equal(final.usage.input_tokens,undefined);
-    assert.equal(final.usage.output_tokens,undefined);
+    assert.equal(final.usage.usage_status,'watermark_terminal');
+    assert.equal(final.usage.input_tokens,25328);
+    assert.equal(final.usage.output_tokens,0);
+    assert.equal(final.usage.total_tokens,25328);
     assert.equal(final.usage.observed_output_tokens,1,'final leg only counts its own visible output without rebilling or subtracting parked estimate');
     assert.equal(final.usage.acp_turn_usage.scope,'prompt_aggregate');
     assert.equal(final.usage.acp_turn_usage.outputTokens,1000,'cumulative official output stays unsubtracted in acp_turn_usage');

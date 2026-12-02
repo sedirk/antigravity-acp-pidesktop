@@ -18,6 +18,16 @@ function unavailable(usage) {
   }
   assert.equal(usage.usage_status, 'unavailable');
 }
+function watermarkTerminal(usage, expected) {
+  assert.equal(usage.usage_status, 'watermark_terminal');
+  assert.equal(usage.estimated, false);
+  assert.equal(usage.input_tokens ?? usage.prompt_tokens, expected);
+  assert.equal(usage.output_tokens ?? usage.completion_tokens, 0);
+  assert.equal(usage.total_tokens, expected);
+  for (const key of ['prompt_tokens_details', 'input_tokens_details', 'completion_tokens_details', 'output_tokens_details']) {
+    assert.equal(usage[key], undefined, key + ' must be absent on watermark_terminal');
+  }
+}
 function frames(text) {
   return text.split(/\r?\n\r?\n/).map(frame => /^data: (.+)$/m.exec(frame)?.[1]).filter(x => x && x !== '[DONE]').map(JSON.parse);
 }
@@ -175,21 +185,23 @@ async function fixture(api, { bridge = false, watermarks = [132000], terminal = 
     await check(`${api}: no-watermark terminal still uses complete unsplit counters`, async () => {
       const f = await fixture(api, { watermarks: [] }); assert.equal(f.responses[0].input_tokens ?? f.responses[0].prompt_tokens, 100000);
     });
-    await check(`${api}: missing terminal keeps watermark diagnostic-only`, async () => {
-      const f = await fixture(api, { terminal: null }); unavailable(f.responses[0]); assert.equal(f.responses[0].context_used, 132000);
+    await check(`${api}: missing terminal emits terminal watermark when attributable`, async () => {
+      const f = await fixture(api, { terminal: null }); watermarkTerminal(f.responses[0], 132000); assert.equal(f.responses[0].context_used, 132000);
     });
     await check(`${api}: duplicate watermark is harmless, genuine contraction is preserved`, async () => {
       const duplicate = await fixture(api, { watermarks: [132000, 132000] }); assert.equal(duplicate.responses[0].usage_status, 'measured');
-      const drop = await fixture(api, { watermarks: [256844, 25328] }); unavailable(drop.responses[0]); assert.equal(drop.responses[0].context_used, 25328); assert.equal(drop.sessions, 1);
+      const drop = await fixture(api, { watermarks: [256844, 25328] }); watermarkTerminal(drop.responses[0], 25328); assert.equal(drop.responses[0].context_used, 25328); assert.equal(drop.sessions, 1);
     });
-    await check(`${api}: native tools and multiple prompt nudges do not masquerade as one call`, async () => {
-      const native = await fixture(api, { nativeTool: true }); unavailable(native.responses[0]);
-      const nudge = await fixture(api, { nudge: true }); unavailable(nudge.responses[0]); assert.equal(nudge.prompts, 2); assert.equal(nudge.responses[0].acp_turn_usage.prompt_count, 2);
+    await check(`${api}: native tools and multiple prompt nudges emit terminal watermark without masquerading as measured`, async () => {
+      const native = await fixture(api, { nativeTool: true }); watermarkTerminal(native.responses[0], 132000);
+      const nudge = await fixture(api, { nudge: true }); watermarkTerminal(nudge.responses[0], 132000); assert.equal(nudge.prompts, 2); assert.equal(nudge.responses[0].acp_turn_usage.prompt_count, 2);
     });
     for (const late of [false, true]) await check(`${api}: multi-leg ${late ? 'late' : 'current'} watermarks and cumulative terminal`, async () => {
       const f = await fixture(api, { bridge: true, watermarks: [184000, 192000, 25328], terminal: rawUsage(900000, 90000, 800000), late, fragments: true });
       assert.equal(f.responses.length, 4); assert.equal(f.prompts, 1); assert.equal(f.sessions, 1);
-      for (const u of f.responses) { unavailable(u); assert.ok(Number.isFinite(u.observed_output_tokens)); }
+      for (const u of f.responses.slice(0, -1)) { unavailable(u); assert.ok(Number.isFinite(u.observed_output_tokens)); }
+      if (late) watermarkTerminal(f.responses.at(-1), 25328);
+      else unavailable(f.responses.at(-1));
       assert.equal(f.responses.at(-1).acp_turn_usage.cachedReadTokens, 800000);
       assert.equal(f.responses.at(-1).observed_output_tokens, 1);
     });

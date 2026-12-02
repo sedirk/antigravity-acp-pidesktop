@@ -3137,15 +3137,16 @@ async function main() {
   });
 
   await suite('0.24.0 适配：manifest、display_name、Bash 10s 契约与 contextCards（单环无闪烁）', async () => {
-    assert.strictEqual(manifest.version, '2.5.1');
+    assert.strictEqual(manifest.version, '2.5.2');
     assert.strictEqual(manifest.engines && manifest.engines.piDesktop, '>=0.24.0');
     assert.ok(manifest.permissions.includes('ui.contextCards'));
-    assert.ok(!manifest.permissions.includes('renderer.extension'), 'v2.5.1 不再挂载输入框第二圆环，不应申请 renderer.extension 权限');
+    assert.ok(!manifest.permissions.includes('renderer.extension'), 'v2.5.2 不再挂载输入框第二圆环，不应申请 renderer.extension 权限');
     assert.strictEqual(manifest.renderer, undefined);
     assert.strictEqual(manifest.rendererActions, undefined);
     assert.strictEqual(manifest.rendererCallMethods, undefined);
-    assert.deepStrictEqual(manifest.contributes.agentExtensions, ['agent/budget-status-251.mjs']);
-    assert.ok(fs.existsSync(path.join(root, 'agent/budget-status-251.mjs')));
+    assert.deepStrictEqual(manifest.contributes.agentExtensions, ['agent/budget-status-252.mjs']);
+    assert.ok(fs.existsSync(path.join(root, 'agent/budget-status-252.mjs')));
+    assert.ok(!fs.existsSync(path.join(root, 'agent/budget-status-251.mjs')), '已下线的旧扩展入口 251 不应残留');
     assert.ok(!fs.existsSync(path.join(root, 'agent/budget-status-250.mjs')), '已下线的旧扩展入口 250 不应残留');
     assert.ok(!fs.existsSync(path.join(root, 'renderer/context-meter.mjs')), '已下线的输入框插件圆环不应残留');
     assert.strictEqual(manifest.contributes.views[0].scope, 'global');
@@ -3240,6 +3241,24 @@ async function main() {
         if ('status' in row) assert.ok(['running', 'completed', 'failed', 'idle'].includes(row.status));
         if ('onSelect' in row) assert.ok(/^[A-Za-z][A-Za-z0-9_-]{0,63}$/.test(row.onSelect));
       }
+      // v2.5.2: runtimeStatus({ skipDirBytes: true }) 跳过热路径同步 dirSize，默认调用仍保留 dirBytes
+      assert.strictEqual(mainMod._internals.runtimeStatus({ skipDirBytes: true }).dirBytes, undefined);
+      assert.strictEqual(typeof mainMod._internals.runtimeStatus().dirBytes, 'number');
+
+      // v2.5.2 方案 A: usageFor 终态实测水位标准 usage 下发契约
+      const wmTerm = serverLib.usageFor('hi', 'ok', '', { observation: { used: 42000, size: 1048576 }, usageHasTools: true }, { terminal: true });
+      assert.strictEqual(wmTerm.usage_status, 'watermark_terminal');
+      assert.strictEqual(wmTerm.estimated, false);
+      assert.strictEqual(wmTerm.prompt_tokens, 42000);
+      assert.strictEqual(wmTerm.completion_tokens, 0);
+      assert.strictEqual(wmTerm.total_tokens, 42000);
+      // 非终态 / 摘要 / 接续注入 / 取消 / 无可归属实测水位均保持 unavailable
+      assert.strictEqual(serverLib.usageFor('hi', 'ok', '', { observation: { used: 42000 } }).usage_status, 'unavailable');
+      assert.strictEqual(serverLib.usageFor('hi', 'ok', '', { observation: { used: 42000 }, isSummarize: true }, { terminal: true }).usage_status, 'unavailable');
+      assert.strictEqual(serverLib.usageFor('hi', 'ok', '', { observation: { used: 42000 }, hasInjectedCarryover: true }, { terminal: true }).usage_status, 'unavailable');
+      assert.strictEqual(serverLib.usageFor('hi', 'ok', '', { observation: { used: 42000 }, task: { cancelled: true } }, { terminal: true }).usage_status, 'unavailable');
+      assert.strictEqual(serverLib.usageFor('hi', 'ok', '', { observation: { used: null }, usageWatermark: 42000 }, { terminal: true }).usage_status, 'unavailable');
+      assert.strictEqual(serverLib.usageFor('hi', 'ok', '', { observation: { used: 0 }, usageWatermark: 42000 }, { terminal: true }).usage_status, 'unavailable');
     } finally {
       await realGw.close();
       mainMod._internals.setContextMeter(null);

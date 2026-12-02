@@ -1,6 +1,8 @@
 # 2.3.6：插件 usage 映射修复
 
-**2.3.8 增补（不改下面的标准用量规则）：** 两种 API 流式和非流式响应均可提供本次 HTTP 请求的 `x-antigravity-acp-context-id`。可归属的原始 `usage_update` 单独映射到 `usage.acp_context = {source:"acp.usage_update", used, size?}` 和回执；`used` 必须是非负安全整数（允许真实回落及 0），`size` 只取同一条通知里的正安全整数。无可靠水位则不返回此字段。它不是 `context_used`、不是请求输入，也不是整轮累计。如何在 PI 查询，见 [云端实测与原生压缩预算](NATIVE-CONTEXT.md)。
+**2.5.2 增补（方案 A 终态水位对齐）：** 当非挂起终态响应不满足 `measured` 严格单腿条件、但存在当前请求可严格归属且未触发 1.5.0 多拍折叠展开（`!usageWatermarkFolded`）的真实正整数 `usage_update.used`（且非压缩总结、非压缩跨代携带、未取消）时，标准 `usage` 以 `usage_status: "watermark_terminal"`、`estimated: false` 返回 `prompt_tokens/input_tokens = watermark`、`completion_tokens/output_tokens = 0`、`total_tokens = watermark`，使 PI-Desktop 底部原生圆环在多工具链终态收尾后对齐真实上游水位。流式中间帧、工具挂起帧、折叠水位及无可靠水位腿仍严格保持 `usage_status: "unavailable"` 并省略标准计数字段。
+
+**2.3.8 增补：** 两种 API 流式和非流式响应均可提供本次 HTTP 请求的 `x-antigravity-acp-context-id`。可归属的原始 `usage_update` 单独映射到 `usage.acp_context = {source:"acp.usage_update", used, size?}` 和回执；`used` 必须是非负安全整数（允许真实回落及 0），`size` 只取同一条通知里的正安全整数。无可靠水位则不返回此字段。它不是 `context_used`、不是请求输入，也不是整轮累计。如何在 PI 查询，见 [云端实测与原生压缩预算](NATIVE-CONTEXT.md)。
 
 ## 修复范围
 
@@ -17,7 +19,8 @@ Chat 与 Responses 使用同一映射规则：
 | 情况 | 标准 input / output / total / cache / reasoning | 诊断数据 |
 | --- | --- | --- |
 | 完整、未拆分的单次 ACP prompt 终态，未观察到工具、挂起、多次不同水位或重试；若有水位必须与终态 total 一致 | `input = uncached input + cached read + cached write`，输出直接使用官方 output（已含 thought），total 必须与分项自洽 | `usage_status: measured` |
-| 工具挂起、拆分后的终态、多 prompt 催答、不完整／不自洽计数、取消、无法确认作用域 | **省略全部标准计数字段**，不是填 0；不把可见输出估计当官方计数 | `usage_status: unavailable` |
+| 非挂起终态未满足 `measured`，但有当前腿可严格归属且未折叠的真实正整数 `usage_update.used`（非总结/非压缩跨代携带/未取消） | `input = watermark`、`output = 0`、`total = watermark`（`estimated: false`，不伪造缓存/思考分项） | `usage_status: watermark_terminal` |
+| 工具挂起、流式中间帧、多拍折叠水位、无可靠水位、压缩总结、压缩跨代携带、取消或无法确认作用域 | **省略全部标准计数字段**，不是填 0；不把可见输出估计当官方计数 | `usage_status: unavailable` |
 
 - `context_used` / `context_size` 保留旧有上下文诊断口径；其中可能有桥接增量估算或累计值展开，不能当精确输入或计费量。原始水位见 `[acp-diag].rawUsed`。
 - `observed_output_tokens` / `observed_reasoning_tokens` 仅是当前桥接步骤累计观察到的正文、思考及工具参数的本地估计；`output_estimated` 不会使它们变成官方计数。

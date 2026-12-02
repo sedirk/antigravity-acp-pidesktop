@@ -43,7 +43,7 @@ async function main() {
   }
   try {
     await check('listen and health',async()=>{assert.equal(await gateway.listen([port]),port);const h=await (await fetch(`http://127.0.0.1:${port}/health`)).json(); assert.equal(h.port,port);assert.equal(gateway.status().port,port);});
-    await check('text plus tool does not replay or replace session',async()=>{plan.push({updates:[tool,text('final answer'),usage]});const r=await request('a');assert.equal(r.status,200);assert.equal(r.body.output[0].content[0].text,'final answer');assert.equal(serial,1);assert.equal(calls.filter(c=>c[0]==='session/prompt').length,1);assert.ok(logs.some(x=>x.includes('正文 12 字')));assert.equal(r.body.usage.usage_status,'unavailable');assert.equal(r.body.usage.input_tokens,undefined);assert.equal(r.body.usage.context_used,12345);assert.equal(r.body.usage.context_size,1048576);});
+    await check('text plus tool does not replay or replace session',async()=>{plan.push({updates:[tool,text('final answer'),usage]});const r=await request('a');assert.equal(r.status,200);assert.equal(r.body.output[0].content[0].text,'final answer');assert.equal(serial,1);assert.equal(calls.filter(c=>c[0]==='session/prompt').length,1);assert.ok(logs.some(x=>x.includes('正文 12 字')));assert.equal(r.body.usage.usage_status,'watermark_terminal');assert.equal(r.body.usage.input_tokens,12345);assert.equal(r.body.usage.output_tokens,0);assert.equal(r.body.usage.total_tokens,12345);assert.equal(r.body.usage.context_used,12345);assert.equal(r.body.usage.context_size,1048576);});
     await check('same conversation retains context',async()=>{plan.push({updates:[text('next')]});const r=await request('a');assert.equal(serial,1);assert.equal(r.body.usage.usage_status,'unavailable');assert.equal(r.body.usage.input_tokens,undefined);assert.equal(r.body.usage.context_used,12345);});
     await check('different conversation cannot inherit usage',async()=>{plan.push({updates:[text('other')]});const r=await request('b');assert.equal(serial,2);assert.equal(r.body.usage.input_tokens,undefined);assert.notEqual(r.body.usage.context_used,12345);});
     await check('empty tool turn is nudged in the same session, then reported empty',async()=>{plan.push({updates:[tool]},{updates:[tool]},{updates:[tool]});const before=calls.length;const r=await request('a');const prompts=calls.slice(before).filter(c=>c[0]==='session/prompt');assert.equal(r.status,502);assert.equal(r.body.error.code,'EMPTY_RESPONSE');assert.equal(prompts.length,3,'one turn plus two same-session nudges');assert.equal(calls.slice(before).filter(c=>c[0]==='session/new').length,0,'must not switch session');assert.equal(calls.slice(before).filter(c=>c[0]==='session/close').length,0,'must not close the session');assert.ok(prompts.slice(1).every(p=>JSON.stringify(p[1].prompt).includes('没有输出正文')),'nudge text sent in same session');});
@@ -3916,8 +3916,10 @@ async function main() {
       };
       try {
         const r0 = await postResp([{ role: 'user', content: 'seed' }]);
-        assert.equal(r0.usage.usage_status, 'unavailable');
-        assert.equal(r0.usage.input_tokens, undefined);
+        assert.equal(r0.usage.usage_status, 'watermark_terminal');
+        assert.equal(r0.usage.input_tokens, 187300);
+        assert.equal(r0.usage.output_tokens, 0);
+        assert.equal(r0.usage.total_tokens, 187300);
         assert.equal(r0.usage.context_used, 187300);
 
         const hist = [

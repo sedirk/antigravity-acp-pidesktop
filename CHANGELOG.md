@@ -1,5 +1,17 @@
 # 变更记录
 
+## 2.5.2
+
+- **方案 A 终态真实水位对齐原生底部圆环 + 彻底根治右上角会话上下文卡片消失的 5 大根因**：
+  - **方案 A：终态真实 `usage_update` 水位映射为标准 `usage`（`lib/server.js` + `lib/bridge-turn.js`）**：当非挂起终态响应（Chat 非流/流式终帧与 Responses `response.completed`）不满足 `measured` 严格单腿条件、但存在当前请求可严格归属且未被 1.5.0 多拍折叠污染（`!usageWatermarkFolded`）的真实正整数 ACP `usage_update.used`（同时排除 `isSummarize`、压缩跨代携带 `hasInjectedCarryover` 与已取消请求）时，标准 `usage` 返回 `usage_status: "watermark_terminal"`、`estimated: false`、`prompt_tokens/input_tokens = watermark`、`completion_tokens/output_tokens = 0`、`total_tokens = watermark`（流式中间块、工具挂起帧、折叠水位与无真实水位腿严格保持 `usage_status: "unavailable"` 且省略标准计数），使 PI-Desktop 底部原生圆环在每轮多工具链收尾后都能直接同步到真实的 ACP 上游水位，不再停滞在很久以前的旧值。
+  - **根治右上角 `Antigravity ACP` 会话上下文卡片 5 大消失根因**：
+    1. **解耦 10 分钟回执 TTL 与已确认卡片快照（`lib/meter-store.js` + `lib/meter-service.js`）**：10 分钟 HTTP 回执到期仅清理 `bound` 绑定与 `fences` 围栏，不再无故清空 `rows` 中已确认的会话展示快照；同时新增 `onMeterObservation` -> `store.syncReceipt(receipt, used, size)` 实时通道，上游水位到达时即刻落入行快照，即使回执过期后才切回对话仍稳定可见。
+    2. **切换思考档位不再误清卡片（`lib/meter-store.js`）**：`modelChanged` 增设 `lastModels` 记忆与同模型 UUID/思考档位等价判定，仅调整思考强度而不切换不同模型时保持既有读数与栅栏，避免空闲改思考档位后卡片凭空消失。
+    3. **压缩完成与压缩失败自动重采样恢复（`lib/meter-store.js` + `agent/budget-status-252.mjs`）**：`session_before_compact` 撤除旧样本后，`session_compact` 触发 `afterCompact: true, clearUpstream: true` 立即按压缩后上下文重采样 PI 输入预算恢复卡片显示（同时清空压缩前旧 ACP 水位），`session_compact_failed` 触发 `afterCompact: true` 恢复预算与上游水位展示（压缩钩子始终返回 `undefined`，绝不干预宿主压缩决策）。
+    4. **消除热路径同步递归 `dirSize` 导致的宿主 1200ms 超时丢弃（`main.js`）**：新增 `runtimeStatus({ skipDirBytes: true })` 供 `onContextCardItems` 与 `onLoad` 热路径调用，避免遍历 `agy-acp-server` 运行时目录阻塞主进程触发宿主卡片查询超时（配置面板主动查询仍保留完整 `dirBytes`）。
+    5. **消除单步短响应与卡片拉取的 IPC 竞态（`lib/meter-link.js` + `agent/budget-status-252.mjs`）**：IPC 服务端启用 `allowHalfOpen: true` 并在 `receive(v)` 落盘后再 `socket.end()`，发送端 `publisher()` 返回严格 happens-before 的 `lane.done` Promise，`after_provider_response` / `message_end` / `turn_end` / `agent_end` / `tool_execution_end` / `agent_settled` 统一等待送达确认，消除单步快速结束时卡片抢先拉取读不到样本的偶发消失。
+  - **版本热隔离与兼容性**：Agent 扩展入口升级至 `agent/budget-status-252.mjs`（同步移除 `251`），继续保持最低宿主要求 `PI-Desktop >=0.24.0`，完整保留 `before_provider_request` 只读监听（防 `0.24.0` PR `#2545` 前台缓存预热误插轮次）、`<context_budget>` 剥离合并与 `Bash(timeout)` `D329` 毫秒折算保护。
+
 ## 2.5.1
 
 - **底部单圆环收敛、修复右上角原生会话上下文卡片崩溃并消除水位读数闪烁**：

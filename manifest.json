@@ -2,7 +2,7 @@
   "schemaVersion": 1,
   "id": "local.antigravity-acp",
   "name": "Antigravity ACP 网关",
-  "version": "2.5.1",
+  "version": "2.5.2",
   "description": "把 Google 官方 Antigravity ACP 运行时（agy_acp_server.exe）包装成 OpenAI 兼容的本地网关：不抓取 token、不逆向私有接口，凭据由官方二进制自己保管。全面适配 PI-Desktop 0.24.0+（原生 contextRequestId 请求配对与 autoCompactAt 压缩线展示、原生会话上下文浮卡、模型显示名与窗口发现对齐、前台缓存预热安全免疫），提供 /v1/chat/completions 与 /v1/responses（含流式），支持文本 + 图片 + PDF、虚拟模型 + reasoning_effort、工具回交（宿主工具直连）、跨重启 session/load 会话恢复、前缀缓存对齐与用量账本。",
   "main": "main.js",
   "permissions": [
@@ -23,7 +23,7 @@
     "onStartup"
   ],
   "contributes": {
-    "agentExtensions": ["agent/budget-status-251.mjs"],
+    "agentExtensions": ["agent/budget-status-252.mjs"],
     "services": [
       {
         "id": "antigravity-acp-gateway",

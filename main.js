@@ -652,7 +652,8 @@ function detectInstalledVersion(bin) {
   return KNOWN_RUNTIME_EXE_BYTES[exeBytes] || '';
 }
 
-function runtimeStatus() {
+function runtimeStatus(options) {
+  const includeDirBytes = !(options && options.skipDirBytes === true);
   const bin = config ? config.bin : configLib.defaultBin(ctx());
   const dir = runtimeDir();
   const binExists = Boolean(bin) && fs.existsSync(bin);
@@ -668,7 +669,7 @@ function runtimeStatus() {
     bin: bin || '',
     binExists,
     dir,
-    dirBytes: dirSize(dir),
+    dirBytes: includeDirBytes ? dirSize(dir) : undefined,
     expectedBytes: RUNTIME.archiveBytes,
     version: RUNTIME.version,
     installedVersion,
@@ -796,7 +797,7 @@ function onContextCardItems(input) {
   if (!input || input.id !== CONTEXT_CARD_ID) return [];
   const zh = isZhLocale(input.locale);
   const rows = [];
-  const rt = runtimeStatus();
+  const rt = runtimeStatus({ skipDirBytes: true });
   const auth = rt.auth || authStatus();
   const gwStatus = gateway && typeof gateway.status === 'function' ? gateway.status() : null;
   const gwPort = (gwStatus && gwStatus.port) || (config && config.port) || 0;
@@ -935,7 +936,7 @@ module.exports = {
         void toast(`Antigravity 插件还没安装运行时。打开「Antigravity: 打开配置面板」→ 点「下载官方运行时」（v${RUNTIME.version}，约 101 MB）。`, 'warning');
       }, 1500);
     } else {
-      const rt = runtimeStatus();
+      const rt = runtimeStatus({ skipDirBytes: true });
       if (rt.updateAvailable) {
         setTimeout(() => {
           void toast(`检测到官方 ACP 运行时新版本 v${RUNTIME.version}（当前 v${rt.installedVersion}），可在「Antigravity: 打开配置面板」一键升级（约 101 MB）。`, 'info');

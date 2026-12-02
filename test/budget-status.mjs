@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 import http from 'node:http';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { dirname, join } from 'node:path';
-import register from '../agent/budget-status-251.mjs';
+import register from '../agent/budget-status-252.mjs';
 import { endpoint, receiptURL, observation, readReceipt } from '../agent/receipt.mjs';
 import meterLink from '../lib/meter-link.js';
 
@@ -327,6 +327,44 @@ test('meterLink publishes budget with native autoCompactAt, stays steady across 
   assert.ok(received.some((m) => m.sessionId === 'meter-0240-session' && m.phase === 'drop'));
 });
 
+test('v2.5.2: post-compaction resamples budget instead of dropping, failed compaction restores upstream, and agent_end waits for IPC delivery', async (t) => {
+  const received = [];
+  const listener = meterLink.listen((m) => received.push(m));
+  assert.equal(await listener.ready, true);
+  t.after(() => listener.close());
+  const wait = (ms) => new Promise((r) => setTimeout(r, ms));
+  const f = await fixture(t, (_q, r) => json(r, sample(41895, 1048576)));
+  const h = harness(f.base, 'meter-252-compact');
+  t.after(() => h.emit('session_shutdown'));
+  // Single-step happens-before barrier: after await h.response + await agent_end, IPC sample is already received without polling
+  await h.response(receipt, { contextRequestId: 1 });
+  await h.emit('agent_end');
+  assert.ok(received.some((m) => m.sessionId === 'meter-252-compact' && m.phase === 'sample' && m.budget?.tokens === 131752));
+
+  // Failed compaction restores both budget and /acp-context upstream without drop
+  h.emit('session_before_compact', { reason: 'manual' });
+  assert.equal(h.emit('session_compact_failed'), undefined);
+  for (let i = 0; i < 40 && !received.some((m) => m.sessionId === 'meter-252-compact' && m.afterCompact === true && !m.clearUpstream); i++) {
+    await wait(15);
+  }
+  assert.ok(received.some((m) => m.sessionId === 'meter-252-compact' && m.phase === 'sample' && m.afterCompact === true && !m.clearUpstream));
+  assert.equal(received.some((m) => m.sessionId === 'meter-252-compact' && m.phase === 'drop'), false);
+  await h.command();
+  assert.match(h.notices.at(-1), /41,895 \/ 1,048,576/);
+
+  // Successful compaction resamples fresh post-compact budget with clearUpstream: true (never drops card)
+  h.emit('session_before_compact', { reason: 'threshold' });
+  h.ctx.getContextUsage = () => ({ tokens: 32000, contextWindow: 224000, autoCompactAt: 201600 });
+  assert.equal(h.emit('session_compact'), undefined);
+  for (let i = 0; i < 40 && !received.some((m) => m.sessionId === 'meter-252-compact' && m.afterCompact === true && m.clearUpstream === true); i++) {
+    await wait(15);
+  }
+  const afterCompact = received.find((m) => m.sessionId === 'meter-252-compact' && m.afterCompact === true && m.clearUpstream === true);
+  assert.ok(afterCompact);
+  assert.equal(afterCompact.budget?.tokens, 32000);
+  assert.equal(received.some((m) => m.sessionId === 'meter-252-compact' && m.phase === 'drop'), false);
+});
+
 test('actual plugin grant/index/runner and slash command (no model traffic)', { skip: !process.env.PI_TRUSTED_RUNTIME }, async () => {
   const rt = process.env.PI_TRUSTED_RUNTIME;
   const file = (...p) => pathToFileURL(join(rt, ...p)).href;
@@ -354,7 +392,7 @@ test('actual plugin grant/index/runner and slash command (no model traffic)', { 
   let runner;
   try {
     const m = await runtime.loadFromPath(root, ['ui.panel', 'ui.view', 'background.service']);
-    assert.equal(m.version, '2.5.1');
+    assert.equal(m.version, '2.5.2');
     assert.equal(runtime.rendererDescriptor(id), undefined);
     assert.deepEqual(runtime.getAgentExtensions(), []);
     await runtime.loadFromPath(root, m.permissions);

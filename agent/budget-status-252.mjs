@@ -1,4 +1,4 @@
-// Read-only ACP observation + PI input-budget reader for PI-Desktop >=0.24.0.
+// Trusted PI-Desktop agent extension for Antigravity ACP (PI-Desktop >=0.24.0).
 // Relies on native contextRequestId pairing and getContextUsage().autoCompactAt (PR #2451).
 // Keeping a before_provider_request handler also signals hasOpaqueCachePrefixHooks() to 0.24.0
 // foreground cache warming (PR #2545), protecting stateful ACP sessions from idle prefix replays.
@@ -9,9 +9,9 @@ import meterLink from '../lib/meter-link.js';
 const sendMeter = meterLink.publisher();
 const fmt = (n) => n.toLocaleString('en-US');
 
-function meter(s, phase, b) {
+function meter(s, phase, b, extra) {
   const m = s?.meter;
-  if (!m) return;
+  if (!m) return Promise.resolve();
   const sampledAt = Date.now();
   m.next = sampledAt + 5000;
   const budgetPayload = phase === 'sample' && b
@@ -21,8 +21,9 @@ function meter(s, phase, b) {
       ...(b.at !== undefined ? { autoCompactAt: b.at } : {}),
     }
     : undefined;
+  let pending = Promise.resolve();
   try {
-    sendMeter({
+    const p = sendMeter({
       version: 1,
       receipt: m.receipt,
       revision: ++m.revision,
@@ -32,10 +33,14 @@ function meter(s, phase, b) {
       sampledAt,
       ...(m.turnAt ? { turnAt: m.turnAt } : {}),
       phase,
+      ...(extra?.afterCompact === true ? { afterCompact: true } : {}),
+      ...(extra?.clearUpstream === true ? { clearUpstream: true } : {}),
       ...(budgetPayload ? { budget: budgetPayload } : {}),
     });
+    if (p && typeof p.then === 'function') pending = p;
   } catch { /* best-effort local IPC */ }
   if (phase === 'drop') s.meter = undefined;
+  return pending;
 }
 
 const sessions = new Map();
@@ -95,6 +100,8 @@ function forget(s) {
   s.confirmed = undefined;
   s.sample = undefined;
   s.before = undefined;
+  s.savedUrl = undefined;
+  s.savedSample = undefined;
   s.compacting = false;
   s.expect = undefined;
 }
@@ -127,9 +134,10 @@ export default function register(pi) {
   };
   const own = (ctx, s) => !!s && !ctx.signal?.aborted && current(ctx, s) === s.confirmed && !!s.confirmed;
   const active = (ctx, s, token) => !ctx.signal?.aborted && state(ctx) === s && s.ticket === token && own(ctx, s);
-  const sample = (ctx, s) => {
-    if (!s?.meter) return;
-    if (!s.compacting && own(ctx, s)) meter(s, 'sample', budget(ctx));
+  const sample = (ctx, s, extra) => {
+    if (!s?.meter) return Promise.resolve();
+    if (!s.compacting && own(ctx, s)) return meter(s, 'sample', budget(ctx), extra);
+    return Promise.resolve();
   };
 
   // Share only a network result, never a handler's ctx (host revokes SDK proxies after each handler settles).
@@ -215,7 +223,10 @@ export default function register(pi) {
     invalidate(s);
     s.confirmed = k;
     s.sample = undefined;
+    s.savedUrl = undefined;
+    s.savedSample = undefined;
     s.url = url || undefined;
+    let sent = Promise.resolve();
     if (url) {
       s.meter = {
         id: sid(ctx),
@@ -226,15 +237,15 @@ export default function register(pi) {
         revision: 0,
         next: 0,
       };
-      sample(ctx, s);
+      sent = sample(ctx, s);
     }
-    return read(ctx, s);
+    return Promise.all([sent, read(ctx, s)]).then(() => undefined);
   });
 
   pi.on('message_update', (_e, ctx) => {
     const s = state(ctx);
     if (!s || s.ended || s.compacting) return;
-    if (s.meter && Date.now() >= s.meter.next) sample(ctx, s);
+    if (s.meter && Date.now() >= s.meter.next) void sample(ctx, s);
     if (s.url && !s.work && Date.now() >= s.nextRead) return read(ctx, s);
   });
 
@@ -244,27 +255,28 @@ export default function register(pi) {
     if (['aborted', 'error'].includes(e?.message?.stopReason)) {
       s.expect = undefined;
       if (own(ctx, s)) {
-        meter(s, 'drop');
+        const dropped = meter(s, 'drop');
         invalidate(s);
         s.sample = undefined;
+        return dropped;
       }
       return;
     }
     if (!own(ctx, s)) return;
-    sample(ctx, s);
-    if (e?.message?.role && e.message.role !== 'assistant') return;
-    return read(ctx, s, true);
+    const sent = sample(ctx, s);
+    if (e?.message?.role && e.message.role !== 'assistant') return sent;
+    return Promise.all([sent, read(ctx, s, true)]).then(() => undefined);
   };
   pi.on('message_end', endStep);
   pi.on('turn_end', endStep);
 
   pi.on('tool_execution_end', (_e, ctx) => {
     const s = state(ctx);
-    if (!s?.ended) sample(ctx, s);
+    if (!s?.ended && s?.meter) return sample(ctx, s);
   });
   pi.on('agent_settled', (_e, ctx) => {
     const s = state(ctx);
-    sample(ctx, s);
+    if (s?.meter) return sample(ctx, s);
   });
   pi.on('session_info_changed', (_e, ctx) => {
     const s = state(ctx);
@@ -275,24 +287,48 @@ export default function register(pi) {
     if (!s) return;
     if (own(ctx, s)) {
       s.before = budget(ctx);
+      s.savedUrl = s.url;
+      s.savedSample = s.sample;
       s.sample = undefined;
     }
-    meter(s, 'compacting');
+    void meter(s, 'compacting');
     s.compacting = true;
     s.expect = undefined;
     invalidate(s);
   });
 
-  const compactDone = (_e, ctx) => {
+  pi.on('session_compact', (_e, ctx) => {
     const s = state(ctx);
     if (!s) return;
-    meter(s, 'drop');
     s.compacting = false;
     s.expect = undefined;
-    if (own(ctx, s)) s.sample = undefined;
-  };
-  pi.on('session_compact', compactDone);
-  pi.on('session_compact_failed', compactDone);
+    s.savedUrl = undefined;
+    s.savedSample = undefined;
+    if (own(ctx, s)) {
+      s.sample = undefined;
+      if (s.meter) void meter(s, 'sample', budget(ctx), { afterCompact: true, clearUpstream: true });
+    } else {
+      void meter(s, 'drop');
+    }
+  });
+
+  pi.on('session_compact_failed', (_e, ctx) => {
+    const s = state(ctx);
+    if (!s) return;
+    s.compacting = false;
+    s.expect = undefined;
+    if (own(ctx, s)) {
+      if (s.savedUrl !== undefined) s.url = s.savedUrl;
+      if (s.savedSample !== undefined) s.sample = s.savedSample;
+      s.savedUrl = undefined;
+      s.savedSample = undefined;
+      if (s.meter) void meter(s, 'sample', budget(ctx), { afterCompact: true });
+    } else {
+      s.savedUrl = undefined;
+      s.savedSample = undefined;
+      void meter(s, 'drop');
+    }
+  });
 
   pi.on('agent_end', (_e, ctx) => {
     const s = state(ctx);
@@ -300,13 +336,12 @@ export default function register(pi) {
     s.ended = true;
     s.expect = undefined;
     if (ctx.signal?.aborted) {
-      meter(s, 'drop');
+      const dropped = meter(s, 'drop');
       invalidate(s);
       s.sample = undefined;
-      return;
+      return dropped;
     }
-    sample(ctx, s);
-    return read(ctx, s, true);
+    return Promise.all([sample(ctx, s), read(ctx, s, true)]).then(() => undefined);
   });
 
   pi.on('session_shutdown', (_e, ctx) => {

@@ -3,7 +3,7 @@ const {test}=require('node:test'),a=require('node:assert/strict'),p=require('nod
 const {createStore}=require('../lib/meter-store'),{meterService}=require('../lib/meter-service'),{publisher}=require('../lib/meter-link');const t0=Date.now(),A='1'.repeat(32),B='2'.repeat(32);const src=new Map([[A,{seq:1,createdAt:t0,expiresAt:t0+600000,used:111,size:1024}],[B,{seq:2,createdAt:t0,expiresAt:t0+600000,used:null,size:null}]]);
 const msg=(r=A,rev=1,extra={})=>({version:1,sessionId:'pi-one',providerId:'local-abcd',modelId:'test-model',receipt:r,revision:rev,sampledAt:t0,phase:'sample',budget:{tokens:130,limit:100},...extra});
 const wait=ms=>new Promise(r=>setTimeout(r,ms));async function poll(fn){for(let i=0;i<90;i++){const x=await fn();if(x)return x;await wait(12);}a.fail('expected condition');}
-test('receipt ownership, newer HTTP steps, deterministic same-step order, explicit zero/missing size, expiry',()=>{let now=t0;const map=new Map(src),s=createStore(r=>map.get(r),()=>now);a.equal(s.accept(msg()),true);a.deepEqual(s.read('pi-one').upstream,{used:111,size:1024});a.equal(s.accept(msg(A,2,{sessionId:'pi-two'})),false);a.equal(s.accept(msg(B)),true);a.equal(s.read('pi-one').upstream,undefined);a.equal(s.accept(msg(A,999)),false);map.set(B,{...map.get(B),used:0});a.deepEqual(s.read('pi-one').upstream,{used:0});a.equal(s.accept(msg(B,3,{budget:{tokens:0,limit:4}})),true);a.equal(s.accept(msg(B,2)),false);a.equal(s.read('pi-one').budget.tokens,0);now=t0+600000;a.equal(s.read('pi-one'),null);a.equal(s.accept(msg(B,4)),false);});
+test('receipt ownership, newer HTTP steps, deterministic same-step order, explicit zero/missing size, TTL keeps display row while blocking expired writes',()=>{let now=t0;const map=new Map(src),s=createStore(r=>map.get(r),()=>now);a.equal(s.accept(msg()),true);a.deepEqual(s.read('pi-one').upstream,{used:111,size:1024});a.equal(s.accept(msg(A,2,{sessionId:'pi-two'})),false);a.equal(s.accept(msg(B)),true);a.deepEqual(s.read('pi-one').upstream,{used:111,size:1024});a.equal(s.accept(msg(A,999)),false);map.set(B,{...map.get(B),used:0});a.deepEqual(s.read('pi-one').upstream,{used:0});a.equal(s.accept(msg(B,3,{budget:{tokens:0,limit:4}})),true);a.equal(s.accept(msg(B,2)),false);a.equal(s.read('pi-one').budget.tokens,0);now=t0+600000;a.equal(s.read('pi-one').budget.tokens,0);a.deepEqual(s.read('pi-one').upstream,{used:0});a.equal(s.accept(msg(B,4)),false);});
 test('compaction starts by hiding, including veto without a terminal hook; a tombstone rejects late samples',()=>{const s=createStore(r=>src.get(r),()=>t0);s.accept(msg());a.equal(s.accept(msg(A,2,{phase:'compacting'})),true);a.equal(s.read('pi-one'),null);a.equal(s.accept(msg(A,3)),false);s.accept(msg(A,4,{phase:'drop'}));a.equal(s.read('pi-one'),null);a.equal(s.accept(msg(A,5)),false);s.accept(msg(B,1));a.equal(s.read('pi-one').budget.tokens,130);});
 test('malformed/missing identity or source is not rendered; invalid/unknown budget is not zero',()=>{const s=createStore(r=>src.get(r),()=>t0);for(const bad of [{providerId:''},{sessionId:'\n'},{modelId:'X'.repeat(257)},{sampledAt:t0+10000},{revision:.5},{receipt:'0'.repeat(32)},{phase:'error'}])a.equal(s.accept(msg(A,1,bad)),false);a.equal(s.read('pi-one'),null);a.equal(s.accept(msg(A,1,{budget:{tokens:-1,limit:44}})),true);a.equal(s.read('pi-one').budget,undefined);});
 test('local channel validates its own gateway, selection, auth, closed service, and does not cache bootstrap across restart',async()=>{const d=fs.mkdtempSync(p.join(os.tmpdir(),'pi-meter-check-'));let active='pi-one',delayed,reads=0;const gw={meterReceipt:r=>src.get(r)},start=()=>meterService(gw,()=>{reads++;return delayed||Promise.resolve({sessionId:active});},d),pub=publisher(d),rd=s=>s.read('readContextMeter',{sessionId:'pi-one'});let service=start();try{a.ok(await service.ready);pub(msg('0'.repeat(32)));await wait(40);a.equal(await rd(service),null);a.equal(reads,0);pub(msg());a.equal((await poll(()=>rd(service))).budget.tokens,130);active='school';a.equal(await rd(service),null);active='pi-one';a.equal(await service.read('x',{sessionId:'pi-one'}),null);a.equal(await service.read('readContextMeter',{sessionId:'pi-one',receipt:A}),null);
@@ -62,6 +62,75 @@ test('0.24.0 autoCompactAt passthrough/validation and meterService.peekSession',
   }finally{
     svc.close();
     a.equal(svc.peekSession('pi-one'),null);
+    await wait(30);
+    fs.rmSync(d,{recursive:true,force:true});
+  }
+});
+test('v2.5.2: thinking-level modelChanged preserves snapshot, syncReceipt survives TTL, post-compact resample & failure recovery',async()=>{
+  let now=t0,seq=2;
+  const C='3'.repeat(32);
+  const m=new Map([
+    [A,{seq:1,createdAt:t0,expiresAt:t0+600000,used:null,size:null}],
+    [B,{seq:2,createdAt:t0+5,expiresAt:t0+600005,used:null,size:null}],
+  ]);
+  const s=createStore(r=>m.get(r),()=>now,()=>seq);
+  // Accept before usage_update arrives, then gateway pushes syncReceipt; snapshot survives >10m TTL even without an earlier read()
+  a.equal(s.accept(msg(A,1,{providerId:'custom',modelId:'gemini-3-pro',budget:{tokens:1200,limit:200000,autoCompactAt:180000}})),true);
+  s.syncReceipt(A,42000,1048576);
+  // Same-model thinking-level change (UUID provider row) must NOT clear snapshot or set fence
+  now+=50;
+  s.modelChanged({sessionId:'pi-one',modelKey:'7b9e41d0-1111-4222-8333-444455556666/gemini-3-pro'});
+  a.equal(s.fencedAfter('pi-one',now),false);
+  // Advance past 10-min HTTP receipt TTL without having read earlier: confirmed budget & synced upstream remain visible
+  now=t0+700000;
+  const afterTtl=s.read('pi-one');
+  a.ok(afterTtl);
+  a.equal(afterTtl.budget.tokens,1200);
+  a.deepEqual(afterTtl.upstream,{used:42000,size:1048576});
+
+  // Compaction lifecycle: failed compaction restores both budget and upstream; successful compaction resamples fresh budget & suppresses stale upstream until next receipt
+  now=t0+100;seq=3;
+  m.set(C,{seq:3,createdAt:now,expiresAt:now+600000,used:55000,size:1048576});
+  a.equal(s.accept(msg(C,1,{providerId:'custom',modelId:'gemini-3-pro',sampledAt:now,budget:{tokens:190000,limit:200000,autoCompactAt:180000}})),true);
+  a.deepEqual(s.read('pi-one').upstream,{used:55000,size:1048576});
+  // Compaction starts -> hidden during compacting; ordinary sample rejected
+  a.equal(s.accept(msg(C,2,{providerId:'custom',modelId:'gemini-3-pro',sampledAt:now,phase:'compacting'})),true);
+  a.equal(s.read('pi-one'),null);
+  a.equal(s.accept(msg(C,3,{providerId:'custom',modelId:'gemini-3-pro',sampledAt:now,phase:'sample'})),false);
+  // Compaction failed -> afterCompact without clearUpstream restores budget & upstream
+  a.equal(s.accept(msg(C,4,{providerId:'custom',modelId:'gemini-3-pro',sampledAt:now,phase:'sample',afterCompact:true,budget:{tokens:190000,limit:200000,autoCompactAt:180000}})),true);
+  a.equal(s.read('pi-one').budget.tokens,190000);
+  a.deepEqual(s.read('pi-one').upstream,{used:55000,size:1048576});
+  // Compaction succeeds -> afterCompact + clearUpstream shows fresh post-compact budget and suppresses stale receipt upstream
+  a.equal(s.accept(msg(C,5,{providerId:'custom',modelId:'gemini-3-pro',sampledAt:now,phase:'compacting'})),true);
+  a.equal(s.accept(msg(C,6,{providerId:'custom',modelId:'gemini-3-pro',sampledAt:now,phase:'sample',afterCompact:true,clearUpstream:true,budget:{tokens:32000,limit:200000,autoCompactAt:180000}})),true);
+  a.equal(s.read('pi-one').budget.tokens,32000);
+  a.equal(s.read('pi-one').upstream,undefined);
+  // Subsequent same-receipt sample (e.g. agent_settled) and syncReceipt must not resurrect pre-compact upstream
+  s.syncReceipt(C,55000,1048576);
+  a.equal(s.accept(msg(C,7,{providerId:'custom',modelId:'gemini-3-pro',sampledAt:now,phase:'sample',budget:{tokens:32100,limit:200000,autoCompactAt:180000}})),true);
+  a.equal(s.read('pi-one').budget.tokens,32100);
+  a.equal(s.read('pi-one').upstream,undefined);
+
+  // meterService onMeterObservation + publisher() happens-before Promise barrier
+  const d=fs.mkdtempSync(p.join(os.tmpdir(),'pi-meter-sync-'));
+  let obsCb=null;
+  const gw={meterReceipt:r=>m.get(r),meterSeq:()=>seq,onMeterObservation:fn=>{obsCb=fn;return()=>{obsCb=null;};}};
+  const svc=meterService(gw,()=>Promise.resolve({sessionId:'pi-one'}),d);
+  const pub=publisher(d);
+  try{
+    a.ok(await svc.ready);
+    const D='4'.repeat(32);
+    m.set(D,{seq:4,createdAt:now,expiresAt:now+600000,used:null,size:null});
+    await pub(msg(D,1,{providerId:'custom',modelId:'gemini-3-pro',sampledAt:now,budget:{tokens:33000,limit:200000}}));
+    // Immediately readable with zero polling because publisher() resolves strictly after receive()
+    a.equal(svc.peekSession('pi-one').budget.tokens,33000);
+    a.equal(svc.peekSession('pi-one').upstream,undefined);
+    obsCb(D,77777,1048576);
+    a.deepEqual(svc.peekSession('pi-one').upstream,{used:77777,size:1048576});
+  }finally{
+    svc.close();
+    a.equal(obsCb,null);
     await wait(30);
     fs.rmSync(d,{recursive:true,force:true});
   }
