@@ -3137,7 +3137,7 @@ async function main() {
   });
 
   await suite('0.24.0 适配：manifest、display_name、Bash 10s 契约与 contextCards（单环无闪烁）', async () => {
-    assert.strictEqual(manifest.version, '2.5.2');
+    assert.strictEqual(manifest.version, '2.5.3');
     assert.strictEqual(manifest.engines && manifest.engines.piDesktop, '>=0.24.0');
     assert.ok(manifest.permissions.includes('ui.contextCards'));
     assert.ok(!manifest.permissions.includes('renderer.extension'), 'v2.5.2 不再挂载输入框第二圆环，不应申请 renderer.extension 权限');
@@ -3268,6 +3268,130 @@ async function main() {
       if (prevGeminiHome === undefined) delete process.env.GEMINI_HOME;
       else process.env.GEMINI_HOME = prevGeminiHome;
       fs.rmSync(tmpGeminiHome, { recursive: true, force: true });
+    }
+  });
+
+  await suite('v2.5.3: 桥接与 Responses 透传 max_tokens 截断信号 + Write 超长分段写入契约', async () => {
+    const sigWithWrite = bridgeLib.summarizeToolSignatures(bridgeLib.projectTools([
+      { type: 'function', function: { name: 'Write', parameters: { type: 'object', required: ['path', 'content'], properties: { path: { type: 'string' }, content: { type: 'string' } } } } },
+    ]));
+    assert.ok(sigWithWrite.includes('pi-bridge_Write') && sigWithWrite.includes('PUT >$:') && sigWithWrite.includes('口头宣告'));
+    assert.ok(configLib.BUILTIN_BRIDGE_GUIDANCE.includes('严禁仅口头预告'));
+
+    let nextStopReason = 'max_tokens';
+    let serial = 0;
+    const fakeAcp = {
+      ready: true,
+      policyBySession: new Map(),
+      start: async () => {},
+      discover: async () => {},
+      cwdFor: async () => os.tmpdir(),
+      resolveModel: (x) => x,
+      status: () => ({ running: true, ready: true }),
+      notify: () => {},
+      request: async (method, params) => {
+        if (method === 'session/new') return { sessionId: `s-trunc-${++serial}` };
+        if (method === 'session/load') return {};
+        if (method === 'session/prompt') {
+          fakeAcp.onNotification({
+            method: 'session/update',
+            params: { sessionId: params.sessionId, update: { sessionUpdate: 'usage_update', used: 54321, size: 1048576 } },
+          });
+          fakeAcp.onNotification({
+            method: 'session/update',
+            params: { sessionId: params.sessionId, update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: '我现在把完整内容写入文件。' } } },
+          });
+          return { stopReason: nextStopReason };
+        }
+        return {};
+      },
+    };
+    const tmpCfgDir = tempDir('v253-stop-reason');
+    const cfg = {
+      ...configLib.DEFAULTS,
+      port: 0,
+      bind: '127.0.0.1',
+      defaultModel: 'gemini-4-neon',
+      bridgeTools: true,
+      promptTimeoutMs: 20000,
+      promptIdleTimeoutMs: 20000,
+      source: path.join(tmpCfgDir, 'config.json'),
+    };
+    const gw = serverLib.createGateway({
+      acp: fakeAcp,
+      limiter: { run: (f) => f(), stats: () => ({ limit: 0, active: 0, queued: 0 }) },
+      getConfig: () => cfg,
+      log: () => {},
+    });
+    const port = await gw.listen([0]);
+    const parseSse = (raw) => raw.split(/\r?\n/)
+      .filter((line) => line.startsWith('data: ') && line.slice(6).trim() !== '[DONE]')
+      .map((line) => JSON.parse(line.slice(6)));
+    const writeTools = [{ type: 'function', name: 'Write', parameters: { type: 'object', required: ['path', 'content'], properties: { path: { type: 'string' }, content: { type: 'string' } } } }];
+    const chatTools = [{ type: 'function', function: { name: 'Write', parameters: { type: 'object', required: ['path', 'content'], properties: { path: { type: 'string' }, content: { type: 'string' } } } } }];
+    try {
+      // 1) Bridged Responses stream: max_tokens -> response.incomplete + max_output_tokens
+      nextStopReason = 'max_tokens';
+      const r1 = await fetch(`http://127.0.0.1:${port}/v1/responses`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ model: 'gemini-4-neon', stream: true, input: 'write big doc', tools: writeTools, prompt_cache_key: 'trunc-resp-1' }),
+      });
+      const ev1 = parseSse(await r1.text());
+      const incEv = ev1.find((e) => e.type === 'response.incomplete');
+      assert.ok(incEv, 'bridged Responses max_tokens must emit response.incomplete');
+      assert.strictEqual(ev1.some((e) => e.type === 'response.completed'), false);
+      assert.strictEqual(incEv.response.status, 'incomplete');
+      assert.deepStrictEqual(incEv.response.incomplete_details, { reason: 'max_output_tokens' });
+      assert.strictEqual(incEv.response.output[0].status, 'incomplete');
+      assert.strictEqual(incEv.response.usage.input_tokens, 54321);
+
+      // 2) Bridged Chat stream: max_tokens -> finish_reason: 'length'
+      nextStopReason = 'max_tokens';
+      const r2 = await fetch(`http://127.0.0.1:${port}/v1/chat/completions`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ model: 'gemini-4-neon', stream: true, messages: [{ role: 'user', content: 'write big doc chat' }], tools: chatTools }),
+      });
+      const ev2 = parseSse(await r2.text());
+      const fin2 = ev2.find((c) => c.choices && c.choices[0] && c.choices[0].finish_reason);
+      assert.ok(fin2);
+      assert.strictEqual(fin2.choices[0].finish_reason, 'length');
+
+      // 3) Non-bridged Responses stream & non-stream: max_tokens -> incomplete + max_output_tokens
+      nextStopReason = 'max_tokens';
+      const r3 = await fetch(`http://127.0.0.1:${port}/v1/responses`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ model: 'gemini-4-neon', stream: true, input: 'plain stream trunc', prompt_cache_key: 'trunc-plain-1' }),
+      });
+      const ev3 = parseSse(await r3.text());
+      const inc3 = ev3.find((e) => e.type === 'response.incomplete');
+      assert.ok(inc3 && inc3.response.status === 'incomplete');
+      assert.deepStrictEqual(inc3.response.incomplete_details, { reason: 'max_output_tokens' });
+
+      const r4 = await fetch(`http://127.0.0.1:${port}/v1/responses`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ model: 'gemini-4-neon', stream: false, input: 'plain sync trunc', prompt_cache_key: 'trunc-plain-2' }),
+      }).then((r) => r.json());
+      assert.strictEqual(r4.status, 'incomplete');
+      assert.deepStrictEqual(r4.incomplete_details, { reason: 'max_output_tokens' });
+
+      // 4) Normal end_turn stays completed / stop
+      nextStopReason = 'end_turn';
+      const r5 = await fetch(`http://127.0.0.1:${port}/v1/responses`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ model: 'gemini-4-neon', stream: true, input: 'normal done', tools: writeTools, prompt_cache_key: 'trunc-resp-ok' }),
+      });
+      const ev5 = parseSse(await r5.text());
+      const comp5 = ev5.find((e) => e.type === 'response.completed');
+      assert.ok(comp5 && comp5.response.status === 'completed');
+      assert.strictEqual(comp5.response.incomplete_details, undefined);
+    } finally {
+      await gw.close();
+      fs.rmSync(tmpCfgDir, { recursive: true, force: true });
     }
   });
 

@@ -392,7 +392,7 @@ test('actual plugin grant/index/runner and slash command (no model traffic)', { 
   let runner;
   try {
     const m = await runtime.loadFromPath(root, ['ui.panel', 'ui.view', 'background.service']);
-    assert.equal(m.version, '2.5.2');
+    assert.equal(m.version, '2.5.3');
     assert.equal(runtime.rendererDescriptor(id), undefined);
     assert.deepEqual(runtime.getAgentExtensions(), []);
     await runtime.loadFromPath(root, m.permissions);

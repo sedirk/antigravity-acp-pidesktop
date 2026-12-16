@@ -1,5 +1,12 @@
 # 变更记录
 
+## 2.5.3
+
+- **修复桥接模式与 Responses 端点吞掉 `max_tokens` 截断信号，并补充超长文件分段写入契约引导**：
+  - **桥接与非桥接 `stopReason` 完整透传（`lib/bridge-turn.js` + `lib/server.js`）**：捕获桥接轮次（含异常自愈/安全过滤轮换续跑）`prompt(...)` 返回的 `stopReason` 并透传至终止帧：Chat 桥接不再硬编码 `finish_reason: 'stop'`（`max_tokens` 准确映射为 `'length'`），Responses 桥接与非桥接（流式/非流式）在 `stopReason === 'max_tokens'` 时准确下发 `response.incomplete`、`status: 'incomplete'` 与 `incomplete_details: { reason: 'max_output_tokens' }`（消息项 `status: 'incomplete'`），确保 PI-Desktop 宿主能识别 `outputTruncated` 截断状态而不再静默伪装成正常完成，同时保留终态真实 `usage_update` 水位上报。
+  - **超长文件分段写入与防“口头预告漏调工具”引导（`lib/bridge.js` + `lib/config.js`）**：在 `pi-bridge_Write` 签名契约与内置桥接引导词中明确提醒：写超长文件（如数百行文档/代码）优先先写骨架再用 `pi-bridge_Edit`（`PUT >$:`）分段追加或由脚本落盘，以降低单次大 JSON 参数生成期长时间无卡片反馈及撞输出上限的概率，并禁止仅口头预告“准备读写/执行”却不在同一轮发出工具调用。
+
+
 ## 2.5.2
 
 - **方案 A 终态真实水位对齐原生底部圆环 + 彻底根治右上角会话上下文卡片消失的 5 大根因**：
