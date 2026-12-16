@@ -333,7 +333,7 @@
   <!-- 1. 官方运行时管理 (最醒目置顶) -->
   <section class="group highlight">
     <div class="section-header">
-      <h3 class="section">1. 官方运行时 (agy_acp_server)</h3>
+      <h3 class="section">1. 官方运行时 (Antigravity CLI · agy.exe)</h3>
       <span id="rtBadge" class="badge info">检测中…</span>
     </div>
 
@@ -344,7 +344,7 @@
 
     <div class="field wide">
       <label for="bin">运行时程序路径 (bin)</label>
-      <input id="bin" type="text" placeholder="留空即默认使用插件数据目录下的官方运行时">
+      <input id="bin" type="text" placeholder="留空即默认使用插件数据目录下的 runtime/agy.exe（兼容旧版 agy_acp_server.exe）">
       <span class="hint" id="binHint"></span>
     </div>
 
@@ -352,7 +352,7 @@
     <div class="field wide">
       <label>运行时操作与管理</label>
       <div class="btn-group">
-        <button id="install" type="button" class="primary primary-full">下载官方运行时 (约 101 MB)</button>
+        <button id="install" type="button" class="primary primary-full">下载官方运行时 (约 100 MB)</button>
         <button id="restartRuntime" type="button">重启运行时</button>
         <button id="cleanup" type="button">清理运行时文件</button>
         <button id="refreshRuntimeBtn" type="button" class="ghost">刷新运行时状态</button>
@@ -363,26 +363,32 @@
     </div>
   </section>
 
-  <!-- 2. Google 账号认证 (最醒目置顶) -->
+  <!-- 2. Google 账号认证与官方配额 (最醒目置顶) -->
   <section class="group highlight highlight-auth">
     <div class="section-header">
-      <h3 class="section">2. Google 账号认证</h3>
+      <h3 class="section">2. Google 账号认证与官方配额</h3>
       <span id="authBadge" class="badge warn">检测中…</span>
     </div>
 
     <div class="field wide">
       <div style="font-size: 12px; color: #cfcfd6;" id="authStatusText">登录状态：读取中…</div>
-      <span class="hint" id="authDetailText">无需安装 Antigravity 官方客户端。点击下方按钮将唤起后台运行时并在默认浏览器中打开 Google 官方授权页；授权完成后凭据自动持久化在本地。</span>
+      <span class="hint" id="authDetailText">无需安装 Antigravity 官方客户端。Antigravity CLI（agy.exe）通过系统凭据存储独立保管 OAuth 凭据（与旧版 ~/.gemini/antigravity-acp/ 隔离，从旧版升级后需重新登录一次）。</span>
     </div>
 
     <div class="field wide">
       <div class="btn-group">
         <button id="loginGoogle" type="button" class="success primary-full">登录 Google 账号 (调起浏览器)</button>
+        <button id="logoutGoogle" type="button">退出登录</button>
         <button id="refreshAuth" type="button" class="ghost">刷新认证状态</button>
+        <button id="refreshQuota" type="button" class="ghost">查询官方配额</button>
       </div>
     </div>
-  </section>
 
+    <div class="field wide" id="quotaBox" style="display:none; margin-top:4px; padding:8px 10px; background:rgba(0,0,0,0.25); border-radius:6px; border:1px solid rgba(255,255,255,0.08);">
+      <div style="font-size:11.5px; color:#9fb6ff; font-weight:600; margin-bottom:4px;">官方账号配额（agy usage）</div>
+      <div id="quotaContent" style="font-size:11.5px; color:#d4d4dc; line-height:1.6;"></div>
+    </div>
+  </section>
   <!-- 3. 在模型面板中添加使用 -->
   <section class="group highlight">
     <div class="section-header">
@@ -413,9 +419,9 @@
           <button type="button" class="ghost copy-model-btn" data-model="gemini-4-neon" style="padding: 2px 8px; font-size: 11px;">📋 gemini-4-neon</button>
           <button type="button" class="ghost copy-model-btn" data-model="gemini-4-hydrogen" style="padding: 2px 8px; font-size: 11px;">📋 gemini-4-hydrogen</button>
           <button type="button" class="ghost copy-model-btn" data-model="gemini-4-carbon" style="padding: 2px 8px; font-size: 11px;">📋 gemini-4-carbon</button>
-          <button type="button" class="ghost copy-model-btn" data-model="gemini-3.8-flash" style="padding: 2px 8px; font-size: 11px;">📋 gemini-3.8-flash</button>
-          <button type="button" class="ghost copy-model-btn" data-model="claude-opus-4-6-thinking" style="padding: 2px 8px; font-size: 11px;">📋 claude-opus-4-6-thinking</button>
-          <button type="button" class="ghost copy-model-btn" data-model="claude-sonnet-4-6" style="padding: 2px 8px; font-size: 11px;">📋 claude-sonnet-4-6</button>
+          <button type="button" class="ghost copy-model-btn" data-model="gemini-pro-orchestrator-neon" style="padding: 2px 8px; font-size: 11px;">📋 gemini-pro-orchestrator-neon</button>
+          <button type="button" class="ghost copy-model-btn" data-model="claude-opus-5-5" style="padding: 2px 8px; font-size: 11px;">📋 claude-opus-5-5</button>
+          <button type="button" class="ghost copy-model-btn" data-model="claude-sonnet-5-5" style="padding: 2px 8px; font-size: 11px;">📋 claude-sonnet-5-5</button>
         </div>
         <span class="hint" style="margin-top: 4px; display: block;">提示：点击上方按钮可快速复制模型 ID；点击页面底部「列出可用模型」按钮可查看当前授权的全部模型。</span>
       </div>
@@ -469,7 +475,7 @@
     </div>
     <div class="field">
       <label for="defaultModel">默认模型</label>
-      <input id="defaultModel" type="text" placeholder="gemini-3.8-flash">
+      <input id="defaultModel" type="text" placeholder="gemini-4-neon">
     </div>
     <div class="field">
       <label for="modelCacheMinutes">模型缓存（分钟）</label>
@@ -777,13 +783,16 @@
       const snap = await call('gateway:status');
       if (!snap || snap.running !== true) { show('网关未运行', 'err'); return; }
       const limit = snap.limiter || {};
+      const workerLine = snap.workers && snap.workers.singleProcess
+        ? '运行时模式 单进程 agy acp（无独立 localharness worker）'
+        : (snap.workers && snap.workers.supported
+          ? '运行时 worker ' + snap.workers.count + ' 个 · ' + snap.workers.memMB + ' MB'
+          : '运行时 worker（非 Windows，未统计）');
       show([
         '网关 http://127.0.0.1:' + snap.port + '/v1',
         '运行时 ' + (snap.runtimeReady ? '就绪' : '未启动') + (snap.pid ? ' (pid ' + snap.pid + ')' : ''),
         '虚拟模型 ' + snap.models + ' 个',
-        snap.workers && snap.workers.supported
-          ? '运行时 worker ' + snap.workers.count + ' 个 · ' + snap.workers.memMB + ' MB'
-          : '运行时 worker（非 Windows，未统计）',
+        workerLine,
         '并发 ' + (limit.limit > 0 ? limit.limit + '（进行 ' + limit.active + '，排队 ' + limit.queued + '）' : '不限'),
         '工具权限 ' + (snap.toolPolicy || 'all'),
         snap.lastRequest
@@ -844,10 +853,11 @@
       if (badge) { badge.className = 'badge err'; badge.textContent = '安装失败'; }
     } else {
       fill.style.width = rt.binExists ? '100%' : '0%';
-      const verTag = rt.installedVersion ? 'v' + rt.installedVersion : (rt.version ? 'v' + rt.version : '');
+      const verTag = rt.installedVersion ? 'v' + rt.installedVersion : (rt.isLegacy ? '旧版' : (rt.version ? 'v' + rt.version : ''));
+      const kindTag = rt.isLegacy ? '旧版 agy_acp_server' : 'Antigravity CLI (单进程)';
       label.textContent = rt.binExists
-        ? ('已安装' + (verTag ? ' ' + verTag : '') + ' · ' + mb(rt.dirBytes) + (rt.updateAvailable ? ' · 可升级至 v' + rt.version : ' · 卸载插件不会自动删除这些文件'))
-        : '尚未安装运行时（v' + (rt.version || '1.5.2') + '，约 101 MB）';
+        ? ('已安装 ' + kindTag + (verTag ? ' ' + verTag : '') + ' · ' + mb(rt.dirBytes) + (rt.updateAvailable ? ' · 可升级至 v' + rt.version : ' · 卸载插件不会自动删除这些文件'))
+        : '尚未安装运行时（Antigravity CLI v' + (rt.version || '1.5.32') + '，约 100 MB）';
       if (badge) {
         if (rt.updateAvailable) {
           badge.className = 'badge warn';
@@ -865,25 +875,28 @@
     if (summary) {
       if (rt.binExists) {
         const verLabel = rt.installedVersion ? ' v' + rt.installedVersion : '';
+        const kindLabel = rt.isLegacy ? '旧版 agy_acp_server' : 'Antigravity CLI (agy.exe)';
         const tierLabel = rt.tier && rt.tier.name ? ' · ' + rt.tier.name : '';
-        const upgHint = rt.updateAvailable ? ' · <span style="color:#f5c542">可升级至官方 v' + rt.version + '</span>' : '';
-        summary.innerHTML = '<span style="color:#6bd48a;font-weight:600">● 运行时文件' + verLabel + ' 已就绪</span> ' +
+        const upgHint = rt.updateAvailable
+          ? ' · <span style="color:#f5c542">可升级至官方 CLI v' + rt.version + (rt.isLegacy ? '（升级后需重新登录一次）' : '') + '</span>'
+          : '';
+        summary.innerHTML = '<span style="color:#6bd48a;font-weight:600">● ' + kindLabel + verLabel + ' 已就绪</span> ' +
           '<span style="color:#8f8f96">(' + mb(rt.dirBytes) + (rt.pid ? ' · 运行中 PID: ' + rt.pid : ' · 空闲待命') + tierLabel + ')' + upgHint + '</span>';
       } else {
         summary.innerHTML = '<span style="color:#ff8a80;font-weight:600">○ 尚未安装官方运行时</span> ' +
-          '<span style="color:#8f8f96">（请点击下方按钮一键下载 v' + (rt.version || '1.5.2') + '，约 101 MB）</span>';
+          '<span style="color:#8f8f96">（请点击下方按钮一键下载 Antigravity CLI v' + (rt.version || '1.5.32') + '，约 100 MB）</span>';
       }
     }
 
     $('install').disabled = rt.busy === true;
     if (rt.updateAvailable) {
-      $('install').textContent = '一键升级官方运行时至 v' + rt.version + ' (约 101 MB)';
+      $('install').textContent = '一键升级官方 CLI 至 v' + rt.version + ' (约 100 MB)';
       $('install').className = 'primary primary-full';
     } else if (rt.binExists) {
-      $('install').textContent = '重新下载官方运行时 v' + (rt.version || '1.5.2') + ' (约 101 MB)';
+      $('install').textContent = '重新下载官方 CLI v' + (rt.version || '1.5.32') + ' (约 100 MB)';
       $('install').className = 'primary-full';
     } else {
-      $('install').textContent = '一键下载官方运行时 v' + (rt.version || '1.5.2') + ' (约 101 MB)';
+      $('install').textContent = '一键下载官方 CLI v' + (rt.version || '1.5.32') + ' (约 100 MB)';
       $('install').className = 'primary primary-full';
     }
     $('cleanup').disabled = rt.busy === true || !(rt.dirBytes > 0);
@@ -918,7 +931,10 @@
         if (!rt.busy) {
           clearInterval(pollTimer);
           pollTimer = null;
-          if (rt.phase === 'done') await load().catch(function () {});
+          if (rt.phase === 'done') {
+            await load().catch(function () {});
+            await refreshAuth(1, true).catch(function () {});
+          }
         }
       } catch (error) { /* 继续轮询 */ }
     }, 800);
@@ -945,34 +961,117 @@
     } catch (error) { show('清理失败：' + (error && error.message ? error.message : error), 'err'); }
   }
 
-  async function refreshAuth(retries = 3) {
+  function escHtml(s) {
+    return String(s == null ? '' : s)
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;');
+  }
+
+  function formatResetTime(iso) {
+    if (!iso) return '';
+    try {
+      const d = new Date(iso);
+      if (Number.isNaN(d.getTime())) return String(iso);
+      const pad = (n) => String(n).padStart(2, '0');
+      return d.getFullYear() + '-' + pad(d.getMonth() + 1) + '-' + pad(d.getDate()) + ' ' + pad(d.getHours()) + ':' + pad(d.getMinutes());
+    } catch { return String(iso); }
+  }
+
+  async function refreshQuota(force) {
+    const box = $('quotaBox');
+    const content = $('quotaContent');
+    const btn = $('refreshQuota');
+    if (!box || !content) return;
+    if (btn) { btn.disabled = true; btn.textContent = '查询配额中…'; }
+    try {
+      const res = await call('usage:quota', { force: Boolean(force) });
+      if (!res || !res.ok) {
+        if (force) {
+          box.style.display = 'block';
+          content.innerHTML = '<span style="color:#ff8a80;">' + escHtml((res && res.error) || '查询配额失败') + '</span>';
+        }
+        return;
+      }
+      const groups = Array.isArray(res.groups) ? res.groups : [];
+      if (groups.length === 0) {
+        box.style.display = 'block';
+        content.textContent = res.text || '暂无配额信息';
+        return;
+      }
+      box.style.display = 'block';
+      content.innerHTML = groups.map((g) => {
+        const rows = (Array.isArray(g.buckets) ? g.buckets : []).map((b) => {
+          const frac = Number(b.remaining_fraction);
+          const pct = Number.isFinite(frac) ? Math.max(0, Math.min(100, Math.round(frac * 100))) : null;
+          const color = pct === null ? '#94a3b8' : (pct >= 50 ? '#6bd48a' : pct >= 20 ? '#f5c542' : '#ff8a80');
+          const reset = b.reset_time ? ' · 重置 ' + escHtml(formatResetTime(b.reset_time)) : '';
+          return '<div style="display:flex; justify-content:space-between; gap:8px; padding:1px 0;">' +
+            '<span>' + escHtml(b.name || b.window || '') + '</span>' +
+            '<span style="color:' + color + '; font-weight:600;">' + (pct === null ? '-' : pct + '%') + '<span style="color:#8f8f96; font-weight:400;">' + reset + '</span></span>' +
+            '</div>';
+        }).join('');
+        return '<div style="margin-bottom:6px;"><div style="color:#e2e8f0; font-weight:600;">' + escHtml(g.name || '') + '</div>' + rows + '</div>';
+      }).join('');
+    } catch (err) {
+      if (force) {
+        box.style.display = 'block';
+        content.innerHTML = '<span style="color:#ff8a80;">查询配额失败：' + escHtml(err && err.message ? err.message : err) + '</span>';
+      }
+    } finally {
+      if (btn) { btn.disabled = false; btn.textContent = '查询官方配额'; }
+    }
+  }
+
+  async function refreshAuth(retries = 3, force = false) {
     const text = $('authStatusText');
+    const detail = $('authDetailText');
     const btn = $('loginGoogle');
+    const logoutBtn = $('logoutGoogle');
+    const quotaBtn = $('refreshQuota');
     const badge = $('authBadge');
     try {
-      const res = await call('auth:status');
+      const res = await call('auth:status', { force: Boolean(force) });
+      const isLegacyStore = res && res.store === 'legacy-file';
+      if (logoutBtn) logoutBtn.disabled = isLegacyStore || !(res && res.loggedIn);
+      if (quotaBtn) quotaBtn.disabled = isLegacyStore || !(res && res.loggedIn);
       if (res && res.loggedIn) {
+        const who = res.account ? ' (' + escHtml(res.account) + ')' : (res.projectId ? ' (' + escHtml(res.projectId) + ')' : '');
+        const storeTag = isLegacyStore ? '旧版文件凭据' : 'Antigravity CLI 系统凭据';
         text.innerHTML = '<span style="color:#6bd48a;font-weight:600">✓ 已登录 Google 账号</span>' +
-          (res.projectId ? ' <span style="color:#8f8f96">(' + res.projectId + ')</span>' : '');
+          (who ? ' <span style="color:#8f8f96">' + who + '</span>' : '') +
+          ' <span style="color:#64748b">· ' + storeTag + '</span>';
         if (badge) { badge.className = 'badge ok'; badge.textContent = '已授权'; }
-        btn.textContent = '重新登录 Google 账号 (调起浏览器)';
+        btn.textContent = '重新登录 / 切换账号 (调起浏览器)';
         btn.className = 'primary-full';
+        if (!isLegacyStore && $('quotaBox') && $('quotaBox').style.display === 'none') {
+          refreshQuota(false);
+        }
       } else {
-        text.innerHTML = '<span style="color:#ff8a80;font-weight:600">✕ 未登录 Google 账号</span> <span style="color:#8f8f96">（缺少有效的本地授权凭据）</span>';
+        const legacyTip = !isLegacyStore && res && res.legacyExists
+          ? '（检测到旧版 agy_acp_server 凭据，新版 agy.exe 使用独立系统凭据，请重新登录一次）'
+          : '（缺少有效的本地授权凭据）';
+        text.innerHTML = '<span style="color:#ff8a80;font-weight:600">✕ 未登录 Google 账号</span> <span style="color:#f5c542">' + legacyTip + '</span>';
         if (badge) { badge.className = 'badge err'; badge.textContent = '未登录'; }
         btn.textContent = '一键登录 Google 账号 (调起浏览器)';
         btn.className = 'success primary-full';
+        if ($('quotaBox')) $('quotaBox').style.display = 'none';
+      }
+      if (detail) {
+        detail.textContent = isLegacyStore
+          ? '当前使用旧版 agy_acp_server.exe（凭据位于 ~/.gemini/antigravity-acp/）。升级至 Antigravity CLI 后支持退出登录与官方配额查询。'
+          : '无需安装 Antigravity 官方客户端。Antigravity CLI（agy.exe）通过系统凭据存储独立保管 OAuth 凭据（与旧版 ~/.gemini/antigravity-acp/ 隔离）。';
       }
     } catch (e) {
       if (retries > 0) {
-        setTimeout(() => refreshAuth(retries - 1), 250);
+        setTimeout(() => refreshAuth(retries - 1, force), 250);
         return;
       }
       text.textContent = '检查登录状态失败：' + (e && e.message ? e.message : e);
       if (badge) { badge.className = 'badge err'; badge.textContent = '检测失败'; }
     }
   }
-
   async function refreshSessions() {
     const sum = $('sessionSummary');
     const table = $('sessionTable');
@@ -1028,13 +1127,38 @@
     } finally { button.disabled = false; }
   });
 
-  $('refreshAuth').addEventListener('click', refreshAuth);
+  $('refreshAuth').addEventListener('click', () => refreshAuth(1, true));
+  if ($('refreshQuota')) {
+    $('refreshQuota').addEventListener('click', () => refreshQuota(true));
+  }
+  if ($('logoutGoogle')) {
+    $('logoutGoogle').addEventListener('click', async () => {
+      const btn = $('logoutGoogle');
+      if (!window.confirm('确认退出当前 Google 账号并清除 Antigravity CLI 本地凭据？')) return;
+      btn.disabled = true;
+      show('正在退出 Google 账号…');
+      try {
+        const res = await call('auth:logout');
+        if (res && res.ok) {
+          show('已退出 Google 账号并清除本地凭据。', 'ok');
+          if ($('quotaBox')) $('quotaBox').style.display = 'none';
+        } else {
+          show('退出登录失败：' + ((res && res.error) || '未知原因'), 'err');
+        }
+      } catch (err) {
+        show('退出登录失败：' + (err && err.message ? err.message : err), 'err');
+      } finally {
+        btn.disabled = false;
+        await refreshAuth(1, true);
+      }
+    });
+  }
   $('loginGoogle').addEventListener('click', async () => {
     const btn = $('loginGoogle');
     const prevText = btn.textContent;
     btn.disabled = true;
     btn.textContent = '正在调起浏览器…';
-    show('正在启动 ACP 运行时以唤起 Google 授权页面，请在弹出的系统浏览器中完成登录…');
+    show('正在唤起 Google 授权页面，请在弹出的系统浏览器中完成登录…');
     try {
       const res = await call('auth:login');
       if (res && res.ok) {
@@ -1047,10 +1171,10 @@
     } finally {
       btn.disabled = false;
       btn.textContent = prevText;
-      await refreshAuth();
+      await refreshAuth(1, true);
+      await refreshQuota(true);
     }
   });
-
   $('refreshSessions').addEventListener('click', refreshSessions);
   $('recycleSessions').addEventListener('click', async () => {
     const btn = $('recycleSessions');
@@ -1109,12 +1233,12 @@
   });
 
   const BUILTIN_COMPACTION_MODELS = [
-    { id: 'gemini-3.8-flash', name: 'Gemini 3.8 Flash' },
     { id: 'gemini-4-neon', name: 'Gemini 4 Neon' },
     { id: 'gemini-4-hydrogen', name: 'Gemini 4 Hydrogen' },
     { id: 'gemini-4-carbon', name: 'Gemini 4 Carbon' },
-    { id: 'claude-sonnet-4-6', name: 'Claude Sonnet 4.6' },
-    { id: 'claude-opus-4-6-thinking', name: 'Claude Opus 4.6 (Thinking)' },
+    { id: 'gemini-pro-orchestrator-neon', name: 'Orchestrator (Neon)' },
+    { id: 'claude-sonnet-5-5', name: 'Claude Sonnet 5.5' },
+    { id: 'claude-opus-5-5', name: 'Claude Opus 5.5' },
   ];
   const COMPACTION_EFFORT_OPTIONS = [
     { value: '', label: '与会话一致' },

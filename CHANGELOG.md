@@ -1,5 +1,15 @@
 # 变更记录
 
+## 2.6.0
+
+- **官方运行时全面升级至 Antigravity CLI `1.5.32`（统一单文件 `agy.exe` + 单进程 `agy acp` 架构）**：
+  - **单进程 `agy acp` 与向下兼容（`lib/core.js` + `lib/config.js`）**：官方运行时由独立双文件 `agy-acp-server 1.5.2`（`agy_acp_server.exe` + `localharness_external.exe`）迁移至统一 Go 单文件 **Antigravity CLI（`agy.exe` `1.5.32`）**，以单进程多会话并发模式 `agy acp` 运行（新建会话提速约 5 倍，消除每会话独立 worker 进程的内存膨胀）；默认运行时路径改为 `runtime/agy.exe`，同时完整保留对已存在或手动指定的旧版 `agy_acp_server.exe`（无参数启动）的向后兼容。
+  - **`eagerMcpServers` 宿主工具直连桥接（`lib/core.js`）**：在 `agy.exe` 的会话参数中自动注入 `_meta.antigravity.eagerMcpServers`，确保单进程 `agy acp` 模式下 `pi-bridge` MCP 工具回交可靠直连且多会话并发路由隔离。
+  - **双源安全下载与单文件原子升级（`main.js`）**：内置下载器默认走 GitHub Release ZIP 主源（`104,903,416` 字节，约 100 MB，SHA-256 `CFEAB00C4EEA88FB5FBB96E5C74BF8C55AABE5059833376B2E35DECDFEBA4570`），失败时自动回退至 GCS 直链单文件 EXE 备用源（`310,732,544` 字节，SHA-256 `BF14C83056131BBB96E0C33CE2596483664CFE94CD3702744F1644F41280902A`）；新增解压归一化（`normalizeExtractedRuntime` 将压缩包内的 `antigravity.exe` 等自动落位为 `agy.exe`）与单文件原子替换回滚，进程树清理同步覆盖 `agy.exe` 与旧版 `agy_acp_server.exe`。
+  - **独立 OAuth 登录、一键退出与官方配额查询（`main.js` + `manifest.json` + `renderer/config.html`）**：适配新版 `agy.exe` 独立系统凭据存储，支持面板与命令面板一键 `agy login`、`agy logout` 及 `agy usage --json` 官方配额实时查询；检测到旧版 `~/.gemini/antigravity-acp/` 凭据时自动提醒从旧版升级的用户重新授权一次；`filterSummaryFiles`（`lib/context.js`）同步过滤 `.gemini/antigravity-cli/(brain|mcp)` 内部元数据路径，防止自动导入的 CLI 历史目录污染摘要。
+  - **适配 `1.5.32` 20 变体模型目录与控制台更新（`renderer/config.html` + `lib/core.js`）**：完整支持 `gemini-4-neon`（含 `minimal`～`xhigh`）、`gemini-4-hydrogen`、`gemini-4-carbon`、`gemini-pro-orchestrator-neon`、`claude-sonnet-5-5` / `claude-opus-5-5` 等模型分组、面板快捷复制与压缩旁路候选；继续严格保持 `v2.5.2` 方案 A 用量映射契约、`v2.5.3` `max_tokens` 截断透传与 PI-Desktop `>=0.24.0` 原生会话上下文浮卡适配。
+
+
 ## 2.5.3
 
 - **修复桥接模式与 Responses 端点吞掉 `max_tokens` 截断信号，并补充超长文件分段写入契约引导**：

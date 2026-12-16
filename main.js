@@ -3,8 +3,8 @@
 /**
  * PI-Desktop 插件入口：Antigravity ACP → OpenAI 兼容本地网关。
  *
- * 边界：本插件只跟本机官方 ACP 二进制（agy_acp_server.exe）用 stdio 通信，
- * 不读取、不转发、不保存任何 Google 凭据；凭据由那个二进制自己保管。
+ * 边界：本插件只跟本机官方 Antigravity CLI（agy.exe acp，兼容旧版 agy_acp_server.exe）用 stdio 通信，
+ * 不读取、不转发、不保存任何 Google 凭据；凭据由官方二进制独立保管。
  */
 
 const fs = require('node:fs');
@@ -14,7 +14,7 @@ const { execFile, spawn, execFileSync } = require('node:child_process');
 
 const configLib = require('./lib/config');
 const proxyLib = require('./lib/proxy');
-const { AcpRuntime, createLimiter, killTree } = require('./lib/core');
+const { AcpRuntime, createLimiter, killTree, isLegacyRuntimeBin } = require('./lib/core');
 const { createGateway } = require('./lib/server');
 const { meterService } = require('./lib/meter-service');
 
@@ -22,6 +22,8 @@ const SERVICE_ID = 'antigravity-acp-gateway';
 const COMMANDS = {
   config: 'antigravity.config',
   login: 'antigravity.login',
+  logout: 'antigravity.logout',
+  quota: 'antigravity.quota',
   status: 'antigravity.status',
   models: 'antigravity.models',
   install: 'antigravity.install-runtime',
@@ -29,19 +31,24 @@ const COMMANDS = {
 };
 
 const RUNTIME = {
-  version: '1.5.2',
-  url: 'https://dl.google.com/agy-extensions/releases/windows/agy-acp-server-1.5.2-windows-x86_64.zip',
-  sha256: '5CBADD4F4DF698572473D8890FC26EC2DC1724501F06E3A963941DAEC2BD21D6',
-  archiveBytes: 105407645,
-  files: ['agy_acp_server.exe', 'localharness_external.exe'],
+  version: '1.5.32',
+  binName: 'agy.exe',
+  url: 'https://github.com/google-antigravity/antigravity-cli/releases/download/1.5.32/agy_cli_windows_x64.zip',
+  sha256: 'CFEAB00C4EEA88FB5FBB96E5C74BF8C55AABE5059833376B2E35DECDFEBA4570',
+  archiveBytes: 104903416,
+  fallbackUrl: 'https://storage.googleapis.com/antigravity-public/antigravity-cli/1.5.32-6473668667244544/windows-x64/cli_windows_x64.exe',
+  fallbackSha256: 'BF14C83056131BBB96E0C33CE2596483664CFE94CD3702744F1644F41280902A',
+  fallbackBytes: 310732544,
+  extractedNames: ['agy.exe', 'antigravity.exe', 'cli_windows_x64.exe'],
+  files: ['agy.exe'],
 };
 
 const KNOWN_RUNTIME_EXE_BYTES = Object.freeze({
   81437336: '1.3.0',
   58314376: '1.5.0',
   58368800: '1.5.2',
+  310732544: '1.5.32',
 });
-
 let pi = null;
 let packageRoot = __dirname;
 let dataPath = '';
@@ -157,13 +164,13 @@ function buildLimiter() {
 
 /**
  * 清理插件自己留下的孤儿运行时。
- * 旧版本只用 child.kill()，Windows 下不会级联，于是 agy_acp_server.exe 与
+ * 旧版本只用 child.kill()，Windows 下不会级联，于是 agy.exe / agy_acp_server.exe 与
  * localharness_external.exe 会残留；它们共享同一账号的并发额度，导致请求偶发超时。
  * 只处理「可执行文件在本插件 runtime 目录下、且父进程已不存在」的进程。
  */
 function listRuntimeServers() {
   if (process.platform !== 'win32') return [];
-  const script = "Get-CimInstance Win32_Process -Filter \"Name='agy_acp_server.exe'\" | Select-Object ProcessId,ParentProcessId,ExecutablePath | ConvertTo-Json -Compress";
+  const script = "Get-CimInstance Win32_Process -Filter \"Name='agy.exe' OR Name='agy_acp_server.exe'\" | Select-Object ProcessId,ParentProcessId,ExecutablePath | ConvertTo-Json -Compress";
   try {
     const out = execFileSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', script], {
       windowsHide: true, timeout: 20000, stdio: ['ignore', 'pipe', 'ignore'],
@@ -263,15 +270,26 @@ function run(file, args, options = {}) {
   });
 }
 
+/** 流式计算文件 SHA-256（大文件不占整块堆内存）。 */
+function sha256File(filePath) {
+  return new Promise((resolve, reject) => {
+    const hash = crypto.createHash('sha256');
+    const stream = fs.createReadStream(filePath);
+    stream.on('data', (chunk) => hash.update(chunk));
+    stream.once('error', reject);
+    stream.once('end', () => resolve(hash.digest('hex').toUpperCase()));
+  });
+}
+
 /** 用 curl 下载并轮询文件大小，进度写进 installState。 */
-async function download(zip) {
-  const partial = `${zip}.part`;
+async function download(destPath, url = RUNTIME.url, expectedBytes = RUNTIME.archiveBytes) {
+  const partial = `${destPath}.part`;
   try { if (fs.existsSync(partial)) fs.unlinkSync(partial); } catch { /* ignore */ }
-  const args = ['-L', '--fail', '--connect-timeout', '20', '--retry', '2', '-o', partial, RUNTIME.url];
+  const args = ['-L', '--fail', '--connect-timeout', '20', '--retry', '2', '-o', partial, url];
   const proxyUrl = resolvedProxy.url;
   if (proxyUrl) args.unshift('--proxy', proxyUrl);
-  setInstall({ phase: 'downloading', received: 0, total: RUNTIME.archiveBytes, startedAt: Date.now(), error: '' });
-  log(`下载运行时：${RUNTIME.url}${resolvedProxy.url ? `（代理 ${resolvedProxy.url}）` : '（直连）'}`);
+  setInstall({ phase: 'downloading', received: 0, total: expectedBytes, startedAt: Date.now(), error: '' });
+  log(`下载运行时：${url}${resolvedProxy.url ? `（代理 ${resolvedProxy.url}）` : '（直连）'}`);
 
   const child = spawn('curl.exe', args, { windowsHide: true });
   const timer = setInterval(() => {
@@ -291,13 +309,43 @@ async function download(zip) {
   }
   const size = fs.statSync(partial).size;
   setInstall({ received: size, total: size });
-  if (fs.existsSync(zip)) fs.unlinkSync(zip);
-  fs.renameSync(partial, zip);
+  if (fs.existsSync(destPath)) fs.unlinkSync(destPath);
+  fs.renameSync(partial, destPath);
   return size;
 }
 
 function psQuote(value) {
   return `'${String(value).replace(/'/g, "''")}'`;
+}
+
+/** 将解压产物中的 antigravity.exe / cli_windows_x64.exe 归一化为 stageDir/agy.exe。 */
+function normalizeExtractedRuntime(stageDir) {
+  const target = path.join(stageDir, RUNTIME.binName);
+  if (fs.existsSync(target) && fs.statSync(target).isFile() && fs.statSync(target).size > 0) {
+    return target;
+  }
+  const candidates = [];
+  for (const name of RUNTIME.extractedNames) {
+    candidates.push(path.join(stageDir, name));
+  }
+  let entries = [];
+  try { entries = fs.readdirSync(stageDir, { withFileTypes: true }); } catch { entries = []; }
+  for (const entry of entries) {
+    if (!entry.isDirectory()) continue;
+    for (const name of RUNTIME.extractedNames) {
+      candidates.push(path.join(stageDir, entry.name, name));
+    }
+  }
+  for (const candidate of candidates) {
+    let st = null;
+    try { st = fs.statSync(candidate); } catch { st = null; }
+    if (!st || !st.isFile() || st.size <= 0) continue;
+    if (path.resolve(candidate).toLowerCase() !== path.resolve(target).toLowerCase()) {
+      fs.renameSync(candidate, target);
+    }
+    return target;
+  }
+  return target;
 }
 
 /**
@@ -316,12 +364,13 @@ async function swapStagedRuntime(stageDir, dir = runtimeDir(), options = {}) {
       throw new Error(`解压后缺少有效的 ${name}`);
     }
   }
-  const stagedBin = path.join(stageDir, 'agy_acp_server.exe');
+  const stagedBin = path.join(stageDir, RUNTIME.binName);
   const bytes = fs.statSync(stagedBin).size;
   fs.writeFileSync(path.join(stageDir, 'runtime-meta.json'), `${JSON.stringify({
     version: RUNTIME.version,
-    sha256: RUNTIME.sha256,
+    sha256: options.sha256 || RUNTIME.sha256,
     exeBytes: bytes,
+    runtimeKind: 'agy-cli',
     installedAt: new Date().toISOString(),
   }, null, 2)}\n`, 'utf8');
 
@@ -334,7 +383,7 @@ async function swapStagedRuntime(stageDir, dir = runtimeDir(), options = {}) {
   let swapped = false;
   runtimeSwapping = true;
   try {
-    if (acp) acp.enterMaintenance('正在升级官方 ACP 运行时，请稍候…');
+    if (acp) acp.enterMaintenance('正在升级官方 Antigravity CLI 运行时，请稍候…');
     stopService();
     if (shouldReap) reapOrphans(dir);
 
@@ -372,50 +421,72 @@ async function swapStagedRuntime(stageDir, dir = runtimeDir(), options = {}) {
     if (movedLiveToBackup && fs.existsSync(backupDir)) {
       try { fs.rmSync(backupDir, { recursive: true, force: true }); } catch { /* ignore */ }
     }
-    return { bin: path.join(dir, 'agy_acp_server.exe'), bytes };
+    return { bin: path.join(dir, RUNTIME.binName), bytes };
   } finally {
     runtimeSwapping = false;
     if (!swapped && fs.existsSync(stageDir)) {
       try { fs.rmSync(stageDir, { recursive: true, force: true }); } catch { /* ignore */ }
     }
-    if (!swapped && hadService && fs.existsSync(path.join(dir, 'agy_acp_server.exe'))) {
+    if (!swapped && hadService && (fs.existsSync(path.join(dir, RUNTIME.binName)) || fs.existsSync(path.join(dir, 'agy_acp_server.exe')))) {
       try { await startService(); } catch (err) { log(`升级回滚后恢复服务失败：${String(err && err.message).slice(0, 160)}`); }
     }
   }
 }
 
-/** 后台任务：下载 → 校验 → 暂存解压 → 原子替换 → 写配置。面板通过 runtime:status 观察。 */
+/** 后台任务：下载（主源 GitHub ZIP，失败自动回退 Google GCS 直链）→ 校验 → 暂存 → 原子替换 → 写配置。 */
 async function runInstall() {
-  if (process.platform !== 'win32') throw new Error('自动安装目前只支持 Windows，请手动放置 agy_acp_server.exe');
+  if (process.platform !== 'win32') throw new Error('自动安装目前只支持 Windows，请手动放置 agy.exe');
+  const prevBin = config ? config.bin : configLib.defaultBin(ctx());
+  const upgradedFromLegacy = Boolean(prevBin && isLegacyRuntimeBin(prevBin) && fs.existsSync(prevBin));
   const dir = runtimeDir();
   const baseDir = path.dirname(dir);
   fs.mkdirSync(baseDir, { recursive: true });
-  const zip = path.join(baseDir, `agy-acp-${RUNTIME.version}.zip`);
-
-  await download(zip);
-
-  setInstall({ phase: 'verifying' });
-  const digest = crypto.createHash('sha256').update(fs.readFileSync(zip)).digest('hex').toUpperCase();
-  if (digest !== RUNTIME.sha256) {
-    try { fs.unlinkSync(zip); } catch { /* ignore */ }
-    throw new Error(`运行时校验失败：期望 ${RUNTIME.sha256.slice(0, 16)}…，实际 ${digest.slice(0, 16)}…`);
-  }
-
-  setInstall({ phase: 'extracting' });
+  const zip = path.join(baseDir, `agy-cli-${RUNTIME.version}.zip`);
   const stageDir = path.join(baseDir, `runtime-staging-${process.pid}-${Date.now()}`);
   fs.rmSync(stageDir, { recursive: true, force: true });
   fs.mkdirSync(stageDir, { recursive: true });
+
+  let usedSha256 = RUNTIME.sha256;
+  let primaryFailed = null;
   try {
-    const expandCmd = `$ErrorActionPreference = 'Stop'; Expand-Archive -LiteralPath ${psQuote(zip)} -DestinationPath ${psQuote(stageDir)} -Force -ErrorAction Stop`;
-    await run('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', expandCmd]);
-  } catch (error) {
-    try { fs.rmSync(stageDir, { recursive: true, force: true }); } catch { /* ignore */ }
-    throw error;
-  } finally {
+    await download(zip, RUNTIME.url, RUNTIME.archiveBytes);
+    setInstall({ phase: 'verifying' });
+    const digest = await sha256File(zip);
+    if (digest !== RUNTIME.sha256) {
+      try { fs.unlinkSync(zip); } catch { /* ignore */ }
+      throw new Error(`运行时校验失败：期望 ${RUNTIME.sha256.slice(0, 16)}…，实际 ${digest.slice(0, 16)}…`);
+    }
+    setInstall({ phase: 'extracting' });
+    try {
+      const expandCmd = `$ErrorActionPreference = 'Stop'; Expand-Archive -LiteralPath ${psQuote(zip)} -DestinationPath ${psQuote(stageDir)} -Force -ErrorAction Stop`;
+      await run('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', expandCmd]);
+      normalizeExtractedRuntime(stageDir);
+    } finally {
+      try { fs.unlinkSync(zip); } catch { /* ignore */ }
+    }
+  } catch (err) {
+    primaryFailed = err;
     try { fs.unlinkSync(zip); } catch { /* ignore */ }
+    try { fs.rmSync(stageDir, { recursive: true, force: true }); } catch { /* ignore */ }
+    if (!RUNTIME.fallbackUrl) throw err;
+    log(`主源下载失败（${String(err && err.message).slice(0, 140)}），自动切换至 Google 官方直链重试…`);
+    fs.mkdirSync(stageDir, { recursive: true });
+    const fallbackExe = path.join(stageDir, RUNTIME.binName);
+    try {
+      await download(fallbackExe, RUNTIME.fallbackUrl, RUNTIME.fallbackBytes);
+      setInstall({ phase: 'verifying' });
+      const digest = await sha256File(fallbackExe);
+      if (digest !== RUNTIME.fallbackSha256) {
+        throw new Error(`备用源校验失败：期望 ${RUNTIME.fallbackSha256.slice(0, 16)}…，实际 ${digest.slice(0, 16)}…`);
+      }
+      usedSha256 = RUNTIME.fallbackSha256;
+    } catch (fallbackErr) {
+      try { fs.rmSync(stageDir, { recursive: true, force: true }); } catch { /* ignore */ }
+      throw new Error(`主源失败（${String(primaryFailed.message || primaryFailed).slice(0, 100)}）；备用源亦失败（${String(fallbackErr.message || fallbackErr).slice(0, 100)}）`);
+    }
   }
 
-  const { bin, bytes } = await swapStagedRuntime(stageDir, dir);
+  const { bin, bytes } = await swapStagedRuntime(stageDir, dir, { sha256: usedSha256 });
   const saved = configLib.savePanel(ctx(), { bin }, null);
   if (!saved.ok) {
     await restartService().catch(() => {});
@@ -423,9 +494,15 @@ async function runInstall() {
   }
   reloadConfig();
   refreshProxy();
+  resetAuthCache();
   setInstall({ phase: 'done', bytes, bin });
   await restartService();
-  await toast(`Antigravity 运行时 v${RUNTIME.version} 已就绪（${Math.round(bytes / 1048576)} MB，SHA256 已校验）`, 'info');
+  const auth = await refreshCliAuthStatus({ force: true }).catch(() => authStatus());
+  if (upgradedFromLegacy && !auth.loggedIn) {
+    await toast(`Antigravity CLI v${RUNTIME.version} 已升级就绪（${Math.round(bytes / 1048576)} MB）。新版使用独立凭据存储，请在面板点击「登录 Google 账号」完成一次重新授权。`, 'warning');
+  } else {
+    await toast(`Antigravity CLI v${RUNTIME.version} 已就绪（${Math.round(bytes / 1048576)} MB，SHA256 已校验）`, 'info');
+  }
 }
 
 function startInstall() {
@@ -450,15 +527,45 @@ function cleanupRuntime() {
   fs.rmSync(dir, { recursive: true, force: true });
   reloadConfig();
   refreshProxy();
+  resetAuthCache();
   setInstall({ phase: 'idle', received: 0, bytes: 0, error: '' });
   log(`已清理运行时：释放 ${Math.round(before / 1048576)} MB`);
   return { ok: true, freedBytes: before, dir };
 }
 
-// ---------------------------------------------------------------- 认证与登录
+// ---------------------------------------------------------------- 认证、登出与官方配额
 
-/** 检查 Google 官方登录凭据是否在位（~/.gemini/antigravity-acp/settings.json 与 acp_token.json）。 */
-function authStatus() {
+const CLI_AUTH_TTL_MS = 30000;
+const QUOTA_TTL_MS = 60000;
+let cliAuthCache = { bin: '', checkedAt: 0, loggedIn: false, account: '', detail: '', checked: false };
+let cliAuthInflight = null;
+let quotaCache = { bin: '', checkedAt: 0, data: null };
+let quotaInflight = null;
+
+function resetAuthCache() {
+  cliAuthCache = { bin: '', checkedAt: 0, loggedIn: false, account: '', detail: '', checked: false };
+  cliAuthInflight = null;
+  quotaCache = { bin: '', checkedAt: 0, data: null };
+  quotaInflight = null;
+}
+
+function cliExecEnv() {
+  const activeProxy = refreshProxy({ force: false });
+  return proxyLib.applyToEnv(process.env, activeProxy ? activeProxy.url : '');
+}
+
+function parseCliAuthOutput(rawText) {
+  const text = String(rawText || '').trim();
+  const m = /Signed in as\s+([^\s(]+)(?:\s*\(([^)]+)\))?/i.exec(text);
+  return {
+    account: m && m[1] ? m[1].trim() : '',
+    method: m && m[2] ? m[2].trim() : '',
+    detail: text.slice(0, 200),
+  };
+}
+
+/** 检查旧版 agy_acp_server 的本地凭据文件（~/.gemini/antigravity-acp/settings.json 与 acp_token.json）。 */
+function legacyAuthStatus() {
   const geminiHome = process.env.GEMINI_HOME || path.join(process.env.USERPROFILE || process.env.HOME || '', '.gemini');
   const dir = path.join(geminiHome, 'antigravity-acp');
   const settingsFile = path.join(dir, 'settings.json');
@@ -478,13 +585,124 @@ function authStatus() {
     hasToken,
     projectId,
     dir,
+    store: 'legacy-file',
+    checked: true,
+  };
+}
+
+/** 异步查询 Antigravity CLI（agy.exe login --status）的真实凭据状态，带单飞与缓存。 */
+async function refreshCliAuthStatus({ force = false } = {}) {
+  const bin = config ? config.bin : configLib.defaultBin(ctx());
+  if (isLegacyRuntimeBin(bin)) return legacyAuthStatus();
+  const legacy = legacyAuthStatus();
+  if (!bin || !fs.existsSync(bin)) {
+    return {
+      loggedIn: false,
+      account: '',
+      store: 'system-keychain',
+      checked: true,
+      binExists: false,
+      legacyExists: legacy.loggedIn,
+    };
+  }
+  const now = Date.now();
+  if (!force && cliAuthCache.checked && cliAuthCache.bin === bin && now - cliAuthCache.checkedAt < CLI_AUTH_TTL_MS) {
+    return {
+      loggedIn: cliAuthCache.loggedIn,
+      account: cliAuthCache.account,
+      detail: cliAuthCache.detail,
+      store: 'system-keychain',
+      checked: true,
+      binExists: true,
+      legacyExists: legacy.loggedIn,
+    };
+  }
+  if (cliAuthInflight && !force) return cliAuthInflight;
+  const runProbe = new Promise((resolve) => {
+    execFile(bin, ['login', '--status'], {
+      cwd: path.dirname(bin),
+      env: cliExecEnv(),
+      windowsHide: true,
+      timeout: 15000,
+      maxBuffer: 1024 * 1024,
+    }, (error, stdout, stderr) => {
+      const combined = `${stdout || ''}\n${stderr || ''}`.trim();
+      const parsed = parseCliAuthOutput(combined);
+      const loggedIn = !error;
+      cliAuthCache = {
+        bin,
+        checkedAt: Date.now(),
+        loggedIn,
+        account: loggedIn ? parsed.account : '',
+        detail: parsed.detail,
+        checked: true,
+      };
+      resolve({
+        loggedIn,
+        account: cliAuthCache.account,
+        detail: cliAuthCache.detail,
+        store: 'system-keychain',
+        checked: true,
+        binExists: true,
+        legacyExists: legacy.loggedIn,
+      });
+    });
+  }).finally(() => {
+    if (cliAuthInflight === runProbe) cliAuthInflight = null;
+  });
+  cliAuthInflight = runProbe;
+  return runProbe;
+}
+
+/** 同步读取当前认证快照（热路径零阻塞；agy.exe 首次未命中缓存时后台异步刷新）。 */
+function authStatus() {
+  const bin = config ? config.bin : configLib.defaultBin(ctx());
+  if (isLegacyRuntimeBin(bin)) return legacyAuthStatus();
+  const legacy = legacyAuthStatus();
+  if (!bin || !fs.existsSync(bin)) {
+    return {
+      loggedIn: false,
+      account: '',
+      store: 'system-keychain',
+      checked: true,
+      binExists: false,
+      legacyExists: legacy.loggedIn,
+    };
+  }
+  const now = Date.now();
+  if (cliAuthCache.checked && cliAuthCache.bin === bin) {
+    if (now - cliAuthCache.checkedAt >= CLI_AUTH_TTL_MS && !cliAuthInflight) {
+      void refreshCliAuthStatus({ force: false }).catch(() => {});
+    }
+    return {
+      loggedIn: cliAuthCache.loggedIn,
+      account: cliAuthCache.account,
+      detail: cliAuthCache.detail,
+      store: 'system-keychain',
+      checked: true,
+      binExists: true,
+      legacyExists: legacy.loggedIn,
+    };
+  }
+  if (!cliAuthInflight) {
+    void refreshCliAuthStatus({ force: false }).catch(() => {});
+  }
+  const optimistic = Boolean(acp && acp.ready && (acp.tierInfo || (acp.discovery && acp.discovery.raw.length > 0)));
+  return {
+    loggedIn: optimistic,
+    account: '',
+    detail: '',
+    store: 'system-keychain',
+    checked: false,
+    binExists: true,
+    legacyExists: legacy.loggedIn,
   };
 }
 
 /**
  * 触发官方运行时进行 Google OAuth 交互式登录：
- * 向 agy_acp_server 发送 authenticate(method_id='oauth-personal')，
- * 运行时内置的 WSGI 临时服务将自动调用 webbrowser.open 弹起默认浏览器完成授权。
+ * - 新版 Antigravity CLI（agy.exe）：调用 `agy.exe login`，自动调起浏览器并将凭据存入系统凭据库；
+ * - 旧版 agy_acp_server.exe：通过 ACP 发送 `authenticate(method_id='oauth-personal')`。
  */
 async function loginGoogle() {
   if (runtimeSwapping || INSTALL_BUSY.has(installState.phase)) {
@@ -497,6 +715,50 @@ async function loginGoogle() {
     const msg = '官方运行时尚未下载，请先在面板点击「下载官方运行时」';
     await toast(msg, 'warning');
     return { ok: false, error: msg };
+  }
+  if (!isLegacyRuntimeBin(bin)) {
+    await toast('正在启动 Antigravity CLI 授权，将自动调起系统浏览器…', 'info');
+    try {
+      log('登录请求：执行 agy.exe login');
+      await new Promise((resolve, reject) => {
+        const child = spawn(bin, ['login'], {
+          cwd: path.dirname(bin),
+          env: cliExecEnv(),
+          windowsHide: true,
+          stdio: ['ignore', 'pipe', 'pipe'],
+        });
+        let stderr = '';
+        let stdout = '';
+        const timer = setTimeout(() => {
+          try { killTree(child.pid); } catch { /* ignore */ }
+          reject(new Error('Google 登录超时（180 秒），请重试'));
+        }, 180000);
+        child.stdout.on('data', (chunk) => { stdout += chunk.toString('utf8'); if (stdout.length > 4096) stdout = stdout.slice(-4096); });
+        child.stderr.on('data', (chunk) => { stderr += chunk.toString('utf8'); if (stderr.length > 4096) stderr = stderr.slice(-4096); });
+        child.once('error', (err) => { clearTimeout(timer); reject(err); });
+        child.once('exit', (code) => {
+          clearTimeout(timer);
+          if (code === 0) resolve({ stdout, stderr });
+          else reject(new Error((stderr || stdout || `agy login 退出码 ${code}`).trim().slice(0, 300)));
+        });
+      });
+      quotaCache = { bin: '', checkedAt: 0, data: null };
+      const auth = await refreshCliAuthStatus({ force: true });
+      log(`Antigravity CLI OAuth 授权完成：loggedIn=${auth.loggedIn}`);
+      if (acp) {
+        try {
+          acp.restart('Google OAuth 登录完成');
+          acp.start().then(() => acp.discover({ force: true }).catch(() => {})).catch(() => {});
+        } catch { /* ignore */ }
+      }
+      await toast('Google 账号授权成功！凭据已保存至系统凭据存储，可直接在 PI-Desktop 中使用。', 'info');
+      return { ok: true, ...auth };
+    } catch (error) {
+      const errText = error && error.message ? error.message : String(error);
+      log(`Antigravity CLI OAuth 授权失败或取消：${errText}`);
+      await toast(`Google 登录未完成：${errText.slice(0, 160)}`, 'error');
+      return { ok: false, error: errText };
+    }
   }
   if (!acp) {
     const msg = 'ACP 运行时未初始化';
@@ -524,6 +786,104 @@ async function loginGoogle() {
   }
 }
 
+/** 退出 Google 账号并清除 Antigravity CLI 保存的系统凭据。 */
+async function logoutGoogle() {
+  if (runtimeSwapping || INSTALL_BUSY.has(installState.phase)) {
+    const msg = '正在安装或升级运行时，请等待完成后再退出登录';
+    await toast(msg, 'warning');
+    return { ok: false, error: msg };
+  }
+  const bin = config ? config.bin : configLib.defaultBin(ctx());
+  if (!bin || !fs.existsSync(bin)) {
+    const msg = '官方运行时尚未安装';
+    return { ok: false, error: msg };
+  }
+  if (isLegacyRuntimeBin(bin)) {
+    const msg = '旧版 agy_acp_server.exe 不支持一键退出登录，请升级至 Antigravity CLI (agy.exe) 或手动清理 ~/.gemini/antigravity-acp/';
+    await toast(msg, 'warning');
+    return { ok: false, unsupported: true, error: msg };
+  }
+  try {
+    log('登出请求：执行 agy.exe logout');
+    await new Promise((resolve, reject) => {
+      execFile(bin, ['logout'], {
+        cwd: path.dirname(bin),
+        env: cliExecEnv(),
+        windowsHide: true,
+        timeout: 20000,
+        maxBuffer: 1024 * 1024,
+      }, (error, stdout, stderr) => {
+        if (error) reject(new Error((stderr || stdout || error.message || 'agy logout 失败').trim().slice(0, 300)));
+        else resolve({ stdout, stderr });
+      });
+    });
+    resetAuthCache();
+    cliAuthCache = { bin, checkedAt: Date.now(), loggedIn: false, account: '', detail: 'Signed out', checked: true };
+    if (acp) {
+      try { acp.restart('用户退出登录'); } catch { /* ignore */ }
+    }
+    await toast('已退出 Google 账号并清除 Antigravity CLI 本地凭据。', 'info');
+    return { ok: true, ...authStatus() };
+  } catch (error) {
+    const errText = error && error.message ? error.message : String(error);
+    log(`Antigravity CLI 退出登录失败：${errText}`);
+    await toast(`退出登录失败：${errText.slice(0, 160)}`, 'error');
+    return { ok: false, error: errText };
+  }
+}
+
+/** 通过 `agy.exe usage --json` 查询官方账号配额（5 小时 / 周额度与重置时间）。 */
+async function fetchQuota({ force = false } = {}) {
+  const bin = config ? config.bin : configLib.defaultBin(ctx());
+  if (!bin || !fs.existsSync(bin)) {
+    return { ok: false, error: '官方运行时尚未安装' };
+  }
+  if (isLegacyRuntimeBin(bin)) {
+    return { ok: false, unsupported: true, error: '当前运行的是旧版 agy_acp_server.exe，升级至 Antigravity CLI (agy.exe) 后可查看官方配额' };
+  }
+  const now = Date.now();
+  if (!force && quotaCache.data && quotaCache.bin === bin && now - quotaCache.checkedAt < QUOTA_TTL_MS) {
+    return quotaCache.data;
+  }
+  if (quotaInflight && !force) return quotaInflight;
+  const runUsage = new Promise((resolve) => {
+    execFile(bin, ['usage', '--json'], {
+      cwd: path.dirname(bin),
+      env: cliExecEnv(),
+      windowsHide: true,
+      timeout: 25000,
+      maxBuffer: 2 * 1024 * 1024,
+    }, (error, stdout, stderr) => {
+      if (error) {
+        const msg = String(stderr || stdout || error.message || '查询配额失败').trim().slice(0, 300);
+        resolve({ ok: false, error: msg });
+        return;
+      }
+      try {
+        const raw = String(stdout || '').trim();
+        const parsed = JSON.parse(raw);
+        const data = (parsed && parsed.command && parsed.command.data) || {};
+        const groups = Array.isArray(data.groups) ? data.groups : [];
+        const result = {
+          ok: true,
+          checkedAt: Date.now(),
+          description: typeof data.description === 'string' ? data.description : '',
+          groups,
+          text: typeof parsed.response === 'string' ? parsed.response : '',
+        };
+        quotaCache = { bin, checkedAt: result.checkedAt, data: result };
+        resolve(result);
+      } catch (parseErr) {
+        resolve({ ok: false, error: `解析配额响应失败：${String(parseErr && parseErr.message).slice(0, 160)}` });
+      }
+    });
+  }).finally(() => {
+    if (quotaInflight === runUsage) quotaInflight = null;
+  });
+  quotaInflight = runUsage;
+  return runUsage;
+}
+
 // ---------------------------------------------------------------- 命令
 
 function registerCommands() {
@@ -534,6 +894,42 @@ function registerCommands() {
     keywords: ['antigravity', 'agy', 'google', 'login', '登录', 'auth', 'oauth'],
     run: async () => {
       await loginGoogle();
+    },
+  });
+
+  pi.commands.register({
+    id: COMMANDS.logout,
+    title: 'Antigravity: 退出 Google 账号',
+    category: 'AI',
+    keywords: ['antigravity', 'agy', 'google', 'logout', '退出', '登出', 'auth'],
+    run: async () => {
+      await logoutGoogle();
+    },
+  });
+
+  pi.commands.register({
+    id: COMMANDS.quota,
+    title: 'Antigravity: 查看账号配额 (agy usage)',
+    category: 'AI',
+    keywords: ['antigravity', 'agy', 'quota', 'usage', '配额', '额度'],
+    run: async () => {
+      const res = await fetchQuota({ force: true });
+      if (!res || !res.ok) {
+        await toast(`查询配额失败：${String((res && res.error) || '未知错误').slice(0, 200)}`, 'warning');
+        return;
+      }
+      const lines = [];
+      for (const group of res.groups || []) {
+        lines.push(`【${group.name || '配额组'}】`);
+        for (const b of group.buckets || []) {
+          const pct = Number.isFinite(Number(b.remaining_fraction))
+            ? `${Math.round(Number(b.remaining_fraction) * 100)}%`
+            : '-';
+          const reset = b.reset_time ? `（重置 ${b.reset_time}）` : '';
+          lines.push(`  · ${b.name || b.window}: 剩余 ${pct}${reset}`);
+        }
+      }
+      await toast(lines.length ? lines.join('\n') : (res.text || '暂无配额数据'), 'info');
     },
   });
 
@@ -589,16 +985,15 @@ function registerCommands() {
 
   pi.commands.register({
     id: COMMANDS.install,
-    title: 'Antigravity: 下载官方 ACP 运行时',
+    title: 'Antigravity: 下载官方 CLI 运行时 (agy.exe)',
     category: 'AI',
     keywords: ['antigravity', 'agy', '运行时', 'runtime', '下载'],
     run: async () => {
       const result = startInstall();
       if (!result.started) { await toast(`已在下载中（${result.phase}），看面板进度即可`, 'info'); return; }
-      await toast('开始下载官方 ACP 运行时 v' + RUNTIME.version + '（约 101 MB），进度见配置面板', 'info');
+      await toast('开始下载官方 Antigravity CLI v' + RUNTIME.version + '（约 100 MB），进度见配置面板', 'info');
     },
   });
-
   pi.commands.register({
     id: COMMANDS.cleanup,
     title: 'Antigravity: 清理已下载的运行时',
@@ -654,23 +1049,38 @@ function detectInstalledVersion(bin) {
 
 function runtimeStatus(options) {
   const includeDirBytes = !(options && options.skipDirBytes === true);
-  const bin = config ? config.bin : configLib.defaultBin(ctx());
   const dir = runtimeDir();
-  const binExists = Boolean(bin) && fs.existsSync(bin);
-  const installedVersion = binExists ? detectInstalledVersion(bin) : '';
   const dirPrefix = dir ? (path.resolve(dir) + path.sep).toLowerCase() : '';
+  let bin = config ? config.bin : configLib.defaultBin(ctx());
+  if (bin && !fs.existsSync(bin) && dirPrefix && path.resolve(bin).toLowerCase().startsWith(dirPrefix)) {
+    const cliBin = path.join(dir, RUNTIME.binName);
+    const legacyBin = path.join(dir, 'agy_acp_server.exe');
+    if (fs.existsSync(cliBin)) bin = cliBin;
+    else if (fs.existsSync(legacyBin)) bin = legacyBin;
+  }
+  const binExists = Boolean(bin) && fs.existsSync(bin);
+  const isLegacy = Boolean(bin && isLegacyRuntimeBin(bin));
+  const installedVersion = binExists ? detectInstalledVersion(bin) : '';
   const isManagedBin = Boolean(bin && dirPrefix) && path.resolve(bin).toLowerCase().startsWith(dirPrefix);
-  const updateAvailable = Boolean(binExists && isManagedBin && installedVersion && installedVersion !== RUNTIME.version);
+  const updateAvailable = Boolean(
+    binExists &&
+    isManagedBin &&
+    (isLegacy || (installedVersion && installedVersion !== RUNTIME.version)),
+  );
   return {
     ...installState,
     busy: runtimeSwapping || INSTALL_BUSY.has(installState.phase),
     ready: Boolean(acp && acp.ready),
     pid: acp && acp.child ? acp.child.pid : null,
     bin: bin || '',
+    binName: RUNTIME.binName,
     binExists,
+    isLegacy,
+    runtimeKind: isLegacy ? 'legacy' : 'agy-cli',
     dir,
     dirBytes: includeDirBytes ? dirSize(dir) : undefined,
     expectedBytes: RUNTIME.archiveBytes,
+    fallbackBytes: RUNTIME.fallbackBytes,
     version: RUNTIME.version,
     installedVersion,
     updateAvailable,
@@ -717,8 +1127,14 @@ async function onPanelInvoke(channel, payload) {
       auth: authStatus(),
     };
   }
-  if (channel === 'auth:status') return authStatus();
+  if (channel === 'auth:status') {
+    return await refreshCliAuthStatus({ force: Boolean(payload && payload.force) });
+  }
   if (channel === 'auth:login') return await loginGoogle();
+  if (channel === 'auth:logout') return await logoutGoogle();
+  if (channel === 'usage:quota') {
+    return await fetchQuota({ force: Boolean(payload && payload.force) });
+  }
   if (channel === 'runtime:restart') {
     if (runtimeSwapping) return { ok: false, error: '正在升级运行时，请稍候' };
     if (!gateway) return { ok: false, error: '网关未运行' };
@@ -813,7 +1229,7 @@ function onContextCardItems(input) {
       status: 'failed',
       onSelect: 'open_config',
     });
-  } else if (!auth.loggedIn) {
+  } else if (!auth.loggedIn && (auth.checked !== false || !acpReady)) {
     rows.push({
       id: 'gateway',
       title: zh ? '等待登录 Google 账号' : 'Google sign-in required',
@@ -933,13 +1349,17 @@ module.exports = {
     // 首次使用引导：缺少运行时时主动提示，不依赖用户先读 README
     if (!config.bin || !fs.existsSync(config.bin)) {
       setTimeout(() => {
-        void toast(`Antigravity 插件还没安装运行时。打开「Antigravity: 打开配置面板」→ 点「下载官方运行时」（v${RUNTIME.version}，约 101 MB）。`, 'warning');
+        void toast(`Antigravity 插件还没安装运行时。打开「Antigravity: 打开配置面板」→ 点「下载官方运行时」（v${RUNTIME.version}，约 100 MB）。`, 'warning');
       }, 1500);
     } else {
+      if (!isLegacyRuntimeBin(config.bin)) {
+        void refreshCliAuthStatus({ force: true }).catch(() => {});
+      }
       const rt = runtimeStatus({ skipDirBytes: true });
       if (rt.updateAvailable) {
         setTimeout(() => {
-          void toast(`检测到官方 ACP 运行时新版本 v${RUNTIME.version}（当前 v${rt.installedVersion}），可在「Antigravity: 打开配置面板」一键升级（约 101 MB）。`, 'info');
+          const curLabel = rt.installedVersion ? `v${rt.installedVersion}` : (rt.isLegacy ? '旧版 agy_acp_server' : '旧版本');
+          void toast(`检测到官方 Antigravity CLI 运行时新版本 v${RUNTIME.version}（当前 ${curLabel}），可在「Antigravity: 打开配置面板」一键升级（约 100 MB）。`, 'info');
         }, 1500);
       }
     }
@@ -969,9 +1389,17 @@ module.exports = {
     restartService,
     startInstall,
     swapStagedRuntime,
+    normalizeExtractedRuntime,
+    sha256File,
     psQuote,
     cleanupRuntime,
     runtimeStatus,
+    authStatus,
+    refreshCliAuthStatus,
+    resetAuthCache,
+    loginGoogle,
+    logoutGoogle,
+    fetchQuota,
     registerCommands,
     unregisterCommands,
     RUNTIME,

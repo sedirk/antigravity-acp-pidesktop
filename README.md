@@ -18,7 +18,7 @@
 
 ---
 
-**2.5.2（最低要求 PI-Desktop `>=0.24.0`，默认运行时 `agy-acp-server 1.5.2`）：** 全面拥抱 PI-Desktop `0.24.0` 正式版——采用**方案 A** 在非挂起终态响应将可严格归属且未折叠的真实 ACP `usage_update.used` 水位映射为标准 `usage`（`usage_status: "watermark_terminal"`），让输入框右下角 PI-Desktop 原生单圆环在多工具链结束后也能实时对齐真实上游水位；同时彻底根治右上角原生**会话上下文浮卡**（`ui.contextCards`）在 10 分钟回执过期、切换思考档位、上下文压缩完成/失败、运行时目录扫描耗时以及单步短响应 IPC 竞态下的偶发消失问题，并与 `/acp-context` 统一展示网关状态、PI 输入预算 / 原生 `autoCompactAt` 自动压缩线与 ACP 上游实测水位。读数口径说明见[会话上下文浮卡与水位读数](docs/CONTEXT-METER.md)与[用量映射合同](docs/USAGE-MAPPING.md)。
+**2.6.0（最低要求 PI-Desktop `>=0.24.0`，默认运行时升级至官方 Antigravity CLI `1.5.32` / `agy.exe`）：** 官方运行时全面迁移至统一 Go 单文件 **Antigravity CLI（`agy.exe` `1.5.32`）**，以单进程 `agy acp` + `eagerMcpServers` 直连桥接模式运行（建会话提速约 5 倍、消除每会话独立 worker 进程内存开销，同时向下兼容旧版 `agy_acp_server.exe`）；面板新增 **一键退出登录（`agy logout`）** 与 **官方模型配额查询（`agy usage --json`）**，并适配 `1.5.32` 最新 20 变体模型目录（含 `gemini-4-neon`、`gemini-4-hydrogen`、`gemini-pro-orchestrator-neon`、`claude-sonnet-5-5` / `claude-opus-5-5` 等）。**从 `2.5.x` 旧版运行时升级的用户**：新版 `agy.exe` 使用独立的系统凭据存储，一键升级运行时后在面板点击一次「登录 Google」即可继续使用（原有对话与方案 A 终态水位 / 原生会话上下文浮卡保持兼容）。读数口径说明见[会话上下文浮卡与水位读数](docs/CONTEXT-METER.md)与[用量映射合同](docs/USAGE-MAPPING.md)。
 
 ## 📑 目录
 
@@ -48,13 +48,13 @@
 
 ## 🌟 为什么选择 Antigravity ACP
 
-Google Antigravity 官方运行时（`agy_acp_server.exe`）拥有强大的智能代理执行、深度思维链和长上下文能力。然而官方通常绑定庞大的客户端，缺少标准的 HTTP API 协议暴露。
+Google Antigravity 官方 CLI 运行时（`agy.exe`，向下兼容旧版 `agy_acp_server.exe`）拥有强大的智能代理执行、深度思维链和长上下文能力。然而官方通常绑定桌面客户端或 CLI 交互，缺少标准的 HTTP API 协议暴露。
 
 **Antigravity ACP 网关插件**应运而生：
-- 🔒 **本地私密安全**：**不逆向私有接口，不上传或劫持 Token**，所有凭据由 Google 官方二进制在本地安全保管。
-- 📦 **免装官方客户端**：内置极简自动化下载与校验机制，无需在电脑上预装数十 GB 的臃肿桌面客户端。
-- ⚡ **原生标准适配**：对外统一提供标准的 `/v1/responses` 与 `/v1/chat/completions` 接口，无缝接入 PI-Desktop、Cherry Studio 等生态工具。
-- 🧠 **思维链自适应**：原生适配 `1.5.2` 最新 **Gemini 4 Neon / Hydrogen（支持 xhigh 极限思考）**、Carbon、Argon 及 Claude 系列，自动解析并下发精确思考深度。
+- 🔒 **本地私密安全**：**不逆向私有接口，不上传或劫持 Token**，所有凭据由 Google 官方 CLI 在系统凭据库中安全保管。
+- 📦 **免装官方客户端**：内置 GitHub Release 主源（约 100 MB）+ GCS 备用源双路下载与 SHA-256 严格校验，一键拉起单进程 `agy acp` 运行时。
+- ⚡ **原生标准适配**：对外统一提供标准的 `/v1/responses` 与 `/v1/chat/completions` 接口，支持 `eagerMcpServers` 工具直连桥接、一键登录/登出与官方配额查询，无缝接入 PI-Desktop、Cherry Studio 等生态工具。
+- 🧠 **思维链自适应**：原生适配 `1.5.32` 最新 **Gemini 4 Neon / Hydrogen（支持 `minimal`～`xhigh` 五档深度思考）**、Carbon、Orchestrator 及 Claude 5.5 / 4.6 系列，自动解析并下发精确思考深度。
 
 ---
 
@@ -75,13 +75,13 @@ flowchart TD
         WebUI["原生侧边栏控制台 (ui.html)"]
     end
 
-    subgraph Runtime["Google 官方 ACP 运行时"]
-        ACP["agy_acp_server.exe"]
-        Auth["本地安全凭据库 (Google OAuth)"]
+    subgraph Runtime["Google 官方 Antigravity CLI 运行时"]
+        ACP["agy.exe acp (单进程多会话)"]
+        Auth["系统安全凭据库 (Google OAuth)"]
     end
 
     subgraph GoogleCloud["Google 云端服务"]
-        GeminiAPI["Gemini 4 / Claude 4.6 模型服务"]
+        GeminiAPI["Gemini 4 / Claude 5.5 模型服务"]
     end
 
     UI -->|"OpenAI Responses / Completions"| Server
@@ -103,7 +103,7 @@ flowchart TD
 
 ### 1. 安装插件
 
-1. 前往 [Releases 发布页面](https://github.com/sedirk/antigravity-acp-pidesktop/releases) 下载最新版本的 `.piplug` 安装包（如 `local.antigravity-acp-2.5.2.piplug`）。
+1. 前往 [Releases 发布页面](https://github.com/sedirk/antigravity-acp-pidesktop/releases) 下载最新版本的 `.piplug` 安装包（如 `local.antigravity-acp-2.6.0.piplug`）。
 2. 在 **PI-Desktop** 中打开 **设置** → **插件**。
 3. 点击右上角 **从本地安装**，选择刚下载的 `.piplug` 文件。
 4. 安装完成后，插件后台将自动初始化并在默认端口 `41910` 启动网关服务。
@@ -113,11 +113,12 @@ flowchart TD
 首次使用时，只需两步即可完成就绪：
 
 1. **打开控制台**：在 PI-Desktop 右侧边栏中点击 **Antigravity ACP** 图标（或在插件详情中点击“打开控制台”）。
-2. **下载运行时**：若“运行时状态”显示未就绪，点击顶部显目的 **一键初始化运行时** 按钮，网关将自动下载轻量级二进制文件并校验 SHA256。
-3. **Google 授权登录**：点击 **一键登录 Google**，系统将自动调起默认浏览器访问 Google 官方授权页；授权成功后，状态将自动跳变为 **已就绪**。
+2. **下载 / 升级运行时**：若“运行时状态”显示未就绪或仍为旧版 `agy_acp_server`，点击顶部 **一键下载 / 升级 Antigravity CLI** 按钮，网关将自动下载官方 `agy.exe 1.5.32`（主源约 100 MB，含备用源回退）并完成 SHA-256 校验与原子切换。
+3. **Google 授权登录与配额查看**：点击 **登录 Google**，系统将调用 `agy login` 调起默认浏览器完成 Google 官方 OAuth 授权；授权后可在面板直接查看官方配额（`agy usage --json`）或随时一键退出登录（`agy logout`）。
 
 > [!TIP]
-> 插件右侧边栏内置了**一键刷新检测**与**自动检测就绪**机制，控制台打开时会自动探活，无需反复重启软件。
+> - **从 `2.5.x` 升级提醒**：旧版 `agy_acp_server.exe` 凭据保存在 `~/.gemini/antigravity-acp/`，新版 `agy.exe` 使用独立的系统凭据库。升级运行时后在面板重新点击一次「登录 Google」即可（插件会自动提示）。
+> - 插件右侧边栏内置了**一键刷新检测**与**自动检测就绪**机制，控制台打开时会自动探活，无需反复重启软件。
 
 ### 3. 在 PI-Desktop 中接入服务
 
@@ -139,7 +140,7 @@ flowchart TD
 
 > [!NOTE]
 > **PI-Desktop `0.24.0+` 原生适配说明**：
-> - `v2.5.2` 要求 **PI-Desktop `>=0.24.0`**，无需任何宿主补丁即可完整运行。宿主已原生合入 `contextRequestId` 进程内请求配对与 `getContextUsage().autoCompactAt` 自动压缩线（`#2451`），`v0.23.0` 时代的可选宿主补丁已下线。
+> - `v2.6.0` 要求 **PI-Desktop `>=0.24.0`**，无需任何宿主补丁即可完整运行。宿主已原生合入 `contextRequestId` 进程内请求配对与 `getContextUsage().autoCompactAt` 自动压缩线（`#2451`），`v2.3.0` 时代的可选宿主补丁已下线。
 > - 输入框右下角仅保留 PI-Desktop 原生单圆环；启用 `ui.contextCards` 与 `agent.extension` 权限后，对话右上角的**原生会话上下文卡片**会自动按当前会话展示网关状态、PI 输入预算估算 / 自动压缩线与 ACP 上游实测水位，也可随时运行 `/acp-context` 查看。
 > - 扩展内保留的 `before_provider_request` 只读监听会自动向 `0.24.0` 前台缓存预热（`#2545`）标记不透明前缀钩子，防止有状态 ACP 会话在空闲时被误重放额外轮次。
 
@@ -153,13 +154,13 @@ flowchart TD
 
 | 虚拟模型 ID | 显示名称 | 默认上下文通告 | 最大输出 | 思考档位支持 | 适用场景 |
 | :--- | :--- | :---: | :---: | :--- | :--- |
-| `gemini-4-neon` | **Gemini 4 Neon** *(1.5.2 新增)* | **256,000** (256K) | **65,536** (64K) | `low`, `medium`, `high`, **`xhigh`** | 高阶智能体编排、复杂工程重构、深度思考推理 |
-| `gemini-4-hydrogen` | **Gemini 4 Hydrogen** *(1.5.2 原生)* | **256,000** (256K) | **65,536** (64K) | `low`, `medium`, `high`, **`xhigh`** | 极深逻辑推演、重大架构设计、超长链代码编写 |
+| `gemini-4-neon` | **Gemini 4 Neon** | **256,000** (256K) | **65,536** (64K) | `minimal`, `low`, `medium`, `high`, **`xhigh`** | 高阶智能体编排、复杂工程重构、深度思考推理 |
+| `gemini-4-hydrogen` | **Gemini 4 Hydrogen** | **256,000** (256K) | **65,536** (64K) | `minimal`, `low`, `medium`, `high`, **`xhigh`** | 极深逻辑推演、重大架构设计、超长链代码编写 |
 | `gemini-4-carbon` | Gemini 4 Carbon | 256,000 (256K) | 65,536 (64K) | `low`, `medium`, `high` | 强推理旗舰模型、工程级代码落地 |
-| `gemini-4-argon` | Gemini 4 Argon | 256,000 (256K) | 32,768 (32K) | `low`, `medium`, `high` | 通用对话、轻度代码、日常任务平衡之选 |
-| `gemini-3.8-flash` | Gemini 3.8 Flash | 256,000 (256K) | 65,536 (64K) | `low`, `medium`, `high` | 毫秒级极速响应、文档总结、日常高频辅助 |
-| `claude-sonnet-4-6` | Claude Sonnet 4.6 (Thinking) | 256,000 (256K) | 131,072 (128K) | `low`, `medium`, `high` | 精致文学撰写、复杂指令跟随、混合思维链 |
-| `claude-opus-4-6-thinking` | Claude Opus 4.6 (Thinking) | 256,000 (256K) | 131,072 (128K) | `low`, `medium`, `high` | 深度复杂推理、高难度综合分析 |
+| `gemini-pro-orchestrator-neon` | **Gemini Pro Orchestrator (Neon)** *(1.5.32 新增)* | 256,000 (256K) | 65,536 (64K) | *内置编排* | 多步代理任务规划与工具协同编排 |
+| `claude-sonnet-5-5-thinking` | **Claude Sonnet 5.5 (Thinking)** *(1.5.32 新增)* | 256,000 (256K) | 131,072 (128K) | `low`, `medium`, `high` | 精致文学撰写、复杂指令跟随、混合思维链 |
+| `claude-opus-5-5-thinking` | **Claude Opus 5.5 (Thinking)** *(1.5.32 新增)* | 256,000 (256K) | 131,072 (128K) | `low`, `medium`, `high` | 深度复杂推理、高难度综合分析 |
+| `claude-sonnet-4-6` | Claude Sonnet 4.6 / Opus 4.6 | 256,000 (256K) | 131,072 (128K) | `low`, `medium`, `high` | 兼容旧目录 Claude 4.6 系列模型 |
 | `gpt-oss-120b` | GPT-OSS 120B | 131,072 (128K) | 32,768 (32K) | *不支持思考* | 开源大参数基座测试与实验对比 |
 
 > 注：实际可见模型取决于当前认证方式与订阅等级；表中为插件默认通告，自定义值不改变上游预算。
@@ -167,10 +168,10 @@ flowchart TD
 
 ### 全新 Gemini 4 Neon / Hydrogen 与 xhigh 档位
 
-`agy-acp-server 1.5.2` 原生内置 **`gemini-4-neon`** 与 **`gemini-4-hydrogen`** 两大模型家族，均支持超高预算深度思考（底层 wire 后缀 `-extra_high`，网关双向标准映射为 `xhigh`）：
+`Antigravity CLI 1.5.32` 原生提供 **`gemini-4-neon`**、**`gemini-4-hydrogen`** 等多档位模型家族，支持超高预算深度思考（底层 wire 后缀 `-extra_high`，网关双向标准映射为 `xhigh`）：
 
-1. **自动聚合与精确下发**：底层运行时的 `-low` / `-medium` / `-high` / `-extra_high`（以及 `-xhigh`、`-max`、`-effort` 与 CCPA 历史别名）会被网关自动聚合为单一虚拟主模型，并在 `session/set_model` 时精确还原为运行时声明的真实 wire ID，彻底避免发送未声明后缀触发 `-32602`。
-2. **档位完整性**：向客户端完整导出 `low`、`medium`、`high`、`xhigh` 四档思考深度（按低到高有序排列），在 PI-Desktop 的模型思考选择器中可直接自由切换。
+1. **自动聚合与精确下发**：底层运行时的 `-minimal` / `-low` / `-medium` / `-high` / `-extra_high`（以及 `-xhigh`、`-max`、`-effort` 与 CCPA 历史别名）会被网关自动聚合为单一虚拟主模型，并在 `session/set_model` 时精确还原为运行时声明的真实 wire ID，彻底避免发送未声明后缀触发 `-32602`。
+2. **档位完整性**：向客户端完整导出对应模型支持的思考深度档位（按低到高有序排列），在 PI-Desktop 的模型思考选择器中可直接自由切换。
 ### 自适应思考工作机制
 
 网关内置的 **Adaptive Thinking Engine** 具备以下核心能力：
@@ -225,8 +226,8 @@ flowchart TD
 
 ### PID 进程树清理与后台自愈
 
-Windows 环境下后台常驻进程（`agy_acp_server.exe` / `localharness_external.exe`）容易因为插件热重载或崩溃变为“僵尸孤儿进程”并锁死端口。
-网关每次启动时通过系统底层进程树拓扑检测，**彻底终结旧进程树**，保证服务百分之百平滑自愈。
+Windows 环境下后台常驻进程（新版 `agy.exe` 以及旧版 `agy_acp_server.exe` / `localharness_external.exe`）容易因为插件热重载或崩溃变为“僵尸孤儿进程”并锁死端口。
+网关每次启动与升级运行时前通过系统底层进程树拓扑检测，**彻底终结受管旧进程树**，保证服务平滑自愈。
 
 ### 原生侧边栏管理控制台
 

@@ -1317,17 +1317,17 @@ async function main() {
   await suite('acp-1.5.0: 运行时元数据升级检测、能力协商、Turn Usage 明细与 usage_update 零值保护', async () => {
     const http = require('node:http');
     const plugin = require(path.join(root, 'main.js'));
-    assert.strictEqual(plugin._internals.RUNTIME.version, '1.5.2');
-    assert.strictEqual(plugin._internals.RUNTIME.archiveBytes, 105407645);
-    assert.strictEqual(plugin._internals.RUNTIME.sha256, '5CBADD4F4DF698572473D8890FC26EC2DC1724501F06E3A963941DAEC2BD21D6');
+    assert.strictEqual(plugin._internals.RUNTIME.version, '1.5.32');
+    assert.strictEqual(plugin._internals.RUNTIME.archiveBytes, 104903416);
+    assert.strictEqual(plugin._internals.RUNTIME.sha256, 'CFEAB00C4EEA88FB5FBB96E5C74BF8C55AABE5059833376B2E35DECDFEBA4570');
 
-    // 1. runtimeStatus 版本检测与 1.3.0 / 1.5.0 → 1.5.2 升级提示判定
-    const rtDataDir = tempDir('rt-152');
+    // 1. runtimeStatus 版本检测与 1.3.0 / 1.5.0 / 1.5.2 → 1.5.32 升级提示判定
+    const rtDataDir = tempDir('rt-1532');
     plugin._internals.setDataPath(rtDataDir);
     const managedDir = path.join(rtDataDir, 'runtime');
     fs.mkdirSync(managedDir, { recursive: true });
-    const exePath = path.join(managedDir, 'agy_acp_server.exe');
-    fs.writeFileSync(exePath, Buffer.alloc(1024));
+    const legacyExePath = path.join(managedDir, 'agy_acp_server.exe');
+    fs.writeFileSync(legacyExePath, Buffer.alloc(1024));
     fs.writeFileSync(path.join(managedDir, 'runtime-meta.json'), JSON.stringify({
       version: '1.3.0',
       exeBytes: 1024,
@@ -1335,24 +1335,31 @@ async function main() {
     plugin._internals.reloadConfig();
     const stOld130 = plugin._internals.runtimeStatus();
     assert.strictEqual(stOld130.installedVersion, '1.3.0');
-    assert.strictEqual(stOld130.version, '1.5.2');
+    assert.strictEqual(stOld130.version, '1.5.32');
+    assert.strictEqual(stOld130.isLegacy, true);
     assert.strictEqual(stOld130.updateAvailable, true);
-
-    fs.writeFileSync(path.join(managedDir, 'runtime-meta.json'), JSON.stringify({
-      version: '1.5.0',
-      exeBytes: 1024,
-    }), 'utf8');
-    const stOld150 = plugin._internals.runtimeStatus();
-    assert.strictEqual(stOld150.installedVersion, '1.5.0');
-    assert.strictEqual(stOld150.version, '1.5.2');
-    assert.strictEqual(stOld150.updateAvailable, true);
 
     fs.writeFileSync(path.join(managedDir, 'runtime-meta.json'), JSON.stringify({
       version: '1.5.2',
       exeBytes: 1024,
     }), 'utf8');
+    const stOld152 = plugin._internals.runtimeStatus();
+    assert.strictEqual(stOld152.installedVersion, '1.5.2');
+    assert.strictEqual(stOld152.version, '1.5.32');
+    assert.strictEqual(stOld152.isLegacy, true);
+    assert.strictEqual(stOld152.updateAvailable, true);
+
+    fs.rmSync(legacyExePath, { force: true });
+    const exePath = path.join(managedDir, 'agy.exe');
+    fs.writeFileSync(exePath, Buffer.alloc(1024));
+    fs.writeFileSync(path.join(managedDir, 'runtime-meta.json'), JSON.stringify({
+      version: '1.5.32',
+      exeBytes: 1024,
+    }), 'utf8');
+    plugin._internals.reloadConfig();
     const stNew = plugin._internals.runtimeStatus();
-    assert.strictEqual(stNew.installedVersion, '1.5.2');
+    assert.strictEqual(stNew.installedVersion, '1.5.32');
+    assert.strictEqual(stNew.isLegacy, false);
     assert.strictEqual(stNew.updateAvailable, false);
 
     // 2. AcpRuntime 1.5.0 能力协商与旧版兼容回退
@@ -1380,7 +1387,7 @@ async function main() {
     };
     const params15 = await acp15.sessionParams(primaryDir, [{ type: 'http', name: 'pi-bridge', url: 'http://127.0.0.1:9999/mcp', headers: [] }]);
     assert.deepStrictEqual(params15.additionalDirectories, [path.resolve(extraDir)]);
-    assert.deepStrictEqual(params15._meta, { antigravity: { mcpMaxOutputBytes: 262144 } });
+    assert.deepStrictEqual(params15._meta, { antigravity: { mcpMaxOutputBytes: 262144, eagerMcpServers: ['pi-bridge'] } });
     const paramsNoMcp = await acp15.sessionParams(primaryDir, []);
     assert.strictEqual(paramsNoMcp._meta, undefined, '无 MCP 服务时不注入 mcpMaxOutputBytes');
     acp15.ingestSessionMeta({ _meta: { antigravity: { tier: { id: 'g1-ultra-tier', name: 'Google AI Ultra' } } } });
@@ -1587,13 +1594,13 @@ async function main() {
       assert.strictEqual(_internals.runtimeStatus().installedVersion, '1.3.0');
       assert.strictEqual(_internals.runtimeStatus().updateAvailable, true);
 
-      // 3a. 暂存目录缺少 localharness_external.exe → 直接报错且清理 stage，旧目录毫发无损
+      // 3a. 暂存目录缺少 agy.exe → 直接报错且清理 stage，旧目录毫发无损
       const badStage = path.join(dataRoot, 'stage-bad');
       fs.mkdirSync(badStage, { recursive: true });
-      fs.writeFileSync(path.join(badStage, 'agy_acp_server.exe'), 'NEW_1_5_0_BIN');
+      fs.writeFileSync(path.join(badStage, 'unrelated.txt'), 'NO_BIN');
       await assert.rejects(
         () => _internals.swapStagedRuntime(badStage, liveDir, { reap: false }),
-        /解压后缺少有效的 localharness_external\.exe/,
+        /解压后缺少有效的 agy\.exe/,
       );
       assert.strictEqual(fs.existsSync(badStage), false);
       assert.strictEqual(fs.readFileSync(oldBin, 'utf8'), 'OLD_1_3_0_BIN');
@@ -1602,8 +1609,7 @@ async function main() {
       // 3b. 模拟 dir→backup 成功但 stage→dir 发生 EPERM → 自动将 backup 回滚回 dir，绝不留混合半残目录
       const rollbackStage = path.join(dataRoot, 'stage-rollback');
       fs.mkdirSync(rollbackStage, { recursive: true });
-      fs.writeFileSync(path.join(rollbackStage, 'agy_acp_server.exe'), 'NEW_1_5_0_BIN');
-      fs.writeFileSync(path.join(rollbackStage, 'localharness_external.exe'), 'NEW_1_5_0_HARNESS');
+      fs.writeFileSync(path.join(rollbackStage, 'agy.exe'), 'NEW_1_5_32_BIN');
       await assert.rejects(
         () => _internals.swapStagedRuntime(rollbackStage, liveDir, {
           reap: false,
@@ -1619,13 +1625,12 @@ async function main() {
       );
       assert.strictEqual(fs.existsSync(rollbackStage), false, '失败的暂存目录必须清理');
       assert.strictEqual(fs.readFileSync(oldBin, 'utf8'), 'OLD_1_3_0_BIN', '旧二进制必须完整回滚');
-      assert.strictEqual(JSON.parse(fs.readFileSync(path.join(liveDir, 'runtime-meta.json'), 'utf8')).version, '1.3.0', '不得误标为 1.5.0');
+      assert.strictEqual(JSON.parse(fs.readFileSync(path.join(liveDir, 'runtime-meta.json'), 'utf8')).version, '1.3.0', '不得误标为 1.5.32');
 
-      // 3c. 模拟短暂 EBUSY 后解锁并完成原子替换 → 升级至 1.5.0 且清理 backup
+      // 3c. 模拟短暂 EBUSY 后解锁并完成原子替换 → 从旧版双 exe 升级至单文件 agy.exe 1.5.32 且清理 backup
       const okStage = path.join(dataRoot, 'stage-ok');
       fs.mkdirSync(okStage, { recursive: true });
-      fs.writeFileSync(path.join(okStage, 'agy_acp_server.exe'), 'NEW_1_5_0_BIN_OK');
-      fs.writeFileSync(path.join(okStage, 'localharness_external.exe'), 'NEW_1_5_0_HARNESS_OK');
+      fs.writeFileSync(path.join(okStage, 'agy.exe'), 'NEW_1_5_32_BIN_OK');
       let transientFailures = 0;
       const swapped = await _internals.swapStagedRuntime(okStage, liveDir, {
         reap: false,
@@ -1639,11 +1644,14 @@ async function main() {
         },
       });
       assert.strictEqual(transientFailures, 2);
-      assert.strictEqual(fs.readFileSync(swapped.bin, 'utf8'), 'NEW_1_5_0_BIN_OK');
-      assert.strictEqual(JSON.parse(fs.readFileSync(path.join(liveDir, 'runtime-meta.json'), 'utf8')).version, '1.5.2');
+      assert.strictEqual(path.basename(swapped.bin), 'agy.exe');
+      assert.strictEqual(fs.readFileSync(swapped.bin, 'utf8'), 'NEW_1_5_32_BIN_OK');
+      assert.strictEqual(fs.existsSync(path.join(liveDir, 'localharness_external.exe')), false, '升级后不应残留旧 localharness_external.exe');
+      assert.strictEqual(JSON.parse(fs.readFileSync(path.join(liveDir, 'runtime-meta.json'), 'utf8')).version, '1.5.32');
       const leftovers = fs.readdirSync(dataRoot).filter((n) => n.includes('.bak-') || n.startsWith('stage-'));
       assert.deepStrictEqual(leftovers, [], '不应残留 backup 或 stage 目录');
-      assert.strictEqual(_internals.runtimeStatus().installedVersion, '1.5.2');
+      assert.strictEqual(_internals.runtimeStatus().installedVersion, '1.5.32');
+      assert.strictEqual(_internals.runtimeStatus().isLegacy, false);
       assert.strictEqual(_internals.runtimeStatus().updateAvailable, false);
     } finally {
       _internals.setDataPath('');
@@ -3137,7 +3145,7 @@ async function main() {
   });
 
   await suite('0.24.0 适配：manifest、display_name、Bash 10s 契约与 contextCards（单环无闪烁）', async () => {
-    assert.strictEqual(manifest.version, '2.5.3');
+    assert.strictEqual(manifest.version, '2.6.0');
     assert.strictEqual(manifest.engines && manifest.engines.piDesktop, '>=0.24.0');
     assert.ok(manifest.permissions.includes('ui.contextCards'));
     assert.ok(!manifest.permissions.includes('renderer.extension'), 'v2.5.2 不再挂载输入框第二圆环，不应申请 renderer.extension 权限');
@@ -3393,6 +3401,121 @@ async function main() {
       await gw.close();
       fs.rmSync(tmpCfgDir, { recursive: true, force: true });
     }
+  });
+
+  await suite('v2.6.0: Antigravity CLI (agy.exe 1.5.32) 单进程启动、eagerMcpServers、默认路径回退、压缩归一化与上下文过滤', async () => {
+    const crypto = require('node:crypto');
+    const { isLegacyRuntimeBin, spawnArgsFor } = require(path.join(root, 'lib/core.js'));
+    const contextLib = require(path.join(root, 'lib/context.js'));
+    const pluginMain = require(path.join(root, 'main.js'));
+
+    // 1. isLegacyRuntimeBin & spawnArgsFor
+    assert.strictEqual(isLegacyRuntimeBin('C:\\rt\\agy.exe'), false);
+    assert.strictEqual(isLegacyRuntimeBin('C:\\rt\\antigravity.exe'), false);
+    assert.strictEqual(isLegacyRuntimeBin(''), false);
+    assert.strictEqual(isLegacyRuntimeBin('C:\\rt\\agy_acp_server.exe'), true);
+    assert.strictEqual(isLegacyRuntimeBin('/opt/bin/agy_acp_server'), true);
+    assert.deepStrictEqual(spawnArgsFor('C:\\rt\\agy.exe'), ['acp']);
+    assert.deepStrictEqual(spawnArgsFor('C:\\rt\\agy_acp_server.exe'), []);
+
+    // 2. sessionParams: agy.exe 注入 eagerMcpServers；旧版 agy_acp_server.exe 不注入
+    const tmpWs = tempDir('v260-ws');
+    const mcpList = [{ type: 'http', name: 'pi-bridge', url: 'http://127.0.0.1:9999/mcp', headers: [] }];
+    const acpCli = new AcpRuntime({
+      getConfig: () => ({ bin: 'C:\\rt\\agy.exe', mcpMaxOutputBytes: 262144 }),
+      log: () => {},
+    });
+    acpCli.agentCapabilities = { _meta: { antigravity: { tier: true, systemPrompt: { append: true } } } };
+    const pCli = await acpCli.sessionParams(tmpWs, mcpList);
+    assert.deepStrictEqual(pCli._meta, { antigravity: { mcpMaxOutputBytes: 262144, eagerMcpServers: ['pi-bridge'] } });
+    const wCli = await acpCli.workers();
+    assert.strictEqual(wCli.singleProcess, true);
+    assert.strictEqual(wCli.count, 0);
+
+    const acpLegacy = new AcpRuntime({
+      getConfig: () => ({ bin: 'C:\\rt\\agy_acp_server.exe', mcpMaxOutputBytes: 262144 }),
+      log: () => {},
+    });
+    acpLegacy.agentCapabilities = { _meta: { antigravity: { tier: true, systemPrompt: { append: true } } } };
+    const pLegacy = await acpLegacy.sessionParams(tmpWs, mcpList);
+    assert.deepStrictEqual(pLegacy._meta, { antigravity: { mcpMaxOutputBytes: 262144 } });
+
+    // 3. defaultBin: 优先 agy.exe，无新包时回退旧版 agy_acp_server.exe
+    const binRoot = tempDir('v260-defaultbin');
+    const rtDir = path.join(binRoot, 'runtime');
+    fs.mkdirSync(rtDir, { recursive: true });
+    assert.strictEqual(path.basename(configLib.defaultBin({ dataPath: binRoot, packageRoot: binRoot })), 'agy.exe');
+    fs.writeFileSync(path.join(rtDir, 'agy_acp_server.exe'), 'LEGACY');
+    assert.strictEqual(path.basename(configLib.defaultBin({ dataPath: binRoot, packageRoot: binRoot })), 'agy_acp_server.exe');
+    fs.writeFileSync(path.join(rtDir, 'agy.exe'), 'NEW_CLI');
+    assert.strictEqual(path.basename(configLib.defaultBin({ dataPath: binRoot, packageRoot: binRoot })), 'agy.exe');
+
+    // 4. normalizeExtractedRuntime: 将 GitHub zip 解压出的 antigravity.exe（含子目录）归一化为 agy.exe
+    const normDir1 = tempDir('v260-norm1');
+    fs.writeFileSync(path.join(normDir1, 'antigravity.exe'), 'CLI_BINARY_TOP');
+    const normPath1 = pluginMain._internals.normalizeExtractedRuntime(normDir1);
+    assert.strictEqual(path.basename(normPath1), 'agy.exe');
+    assert.strictEqual(fs.readFileSync(path.join(normDir1, 'agy.exe'), 'utf8'), 'CLI_BINARY_TOP');
+
+    const normDir2 = tempDir('v260-norm2');
+    fs.mkdirSync(path.join(normDir2, 'nested'), { recursive: true });
+    fs.writeFileSync(path.join(normDir2, 'nested', 'antigravity.exe'), 'CLI_BINARY_SUB');
+    const normPath2 = pluginMain._internals.normalizeExtractedRuntime(normDir2);
+    assert.strictEqual(path.basename(normPath2), 'agy.exe');
+    assert.strictEqual(fs.readFileSync(path.join(normDir2, 'agy.exe'), 'utf8'), 'CLI_BINARY_SUB');
+
+    // 5. sha256File 流式摘要校验
+    const hashFile = path.join(normDir1, 'sample.bin');
+    fs.writeFileSync(hashFile, 'antigravity-cli-1.5.32');
+    const expectedHash = crypto.createHash('sha256').update('antigravity-cli-1.5.32').digest('hex').toUpperCase();
+    assert.strictEqual(await pluginMain._internals.sha256File(hashFile), expectedHash);
+
+    // 6. filterSummaryFiles 过滤 antigravity-acp 与 antigravity-cli 内部元数据路径
+    const rawSummary = `<read-files>
+D:\\proj\\src\\app.ts
+C:\\Users\\u\\.gemini\\antigravity-acp\\brain\\abc\\task.md
+C:\\Users\\u\\.gemini\\antigravity-cli\\brain\\xyz\\plan.md
+C:\\Users\\u\\.gemini\\antigravity-cli\\mcp\\pi-bridge\\Read.json
+</read-files>`;
+    const filtered = contextLib.filterSummaryFiles(rawSummary);
+    assert.ok(filtered.includes('D:\\proj\\src\\app.ts'));
+    assert.ok(!filtered.includes('antigravity-acp'));
+    assert.ok(!filtered.includes('antigravity-cli'));
+    assert.ok(filtered.includes('已过滤或去重 3 项'));
+
+    // 7. 1.5.32 官方 20 模型目录（含 Gemini 4 Neon/Hydrogen/Carbon、Orchestrator、Claude 5.5）分组解析
+    const acp20 = new AcpRuntime({ getConfig: () => ({ ...configLib.DEFAULTS, virtualModels: true }), log: () => {} });
+    acp20.ingestModels([
+      { modelId: 'gemini-4-neon-minimal', name: 'Gemini 4 Neon (Minimal)' },
+      { modelId: 'gemini-4-neon-low', name: 'Gemini 4 Neon (Low)' },
+      { modelId: 'gemini-4-neon-medium', name: 'Gemini 4 Neon (Medium)' },
+      { modelId: 'gemini-4-neon-high', name: 'Gemini 4 Neon (High)' },
+      { modelId: 'gemini-4-neon-extra_high', name: 'Gemini 4 Neon (Extra High)' },
+      { modelId: 'gemini-4-hydrogen-minimal', name: 'Gemini 4 Hydrogen (Minimal)' },
+      { modelId: 'gemini-4-hydrogen-high', name: 'Gemini 4 Hydrogen (High)' },
+      { modelId: 'gemini-4-carbon-low', name: 'Gemini 4 Carbon (Low)' },
+      { modelId: 'gemini-4-carbon-high', name: 'Gemini 4 Carbon (High)' },
+      { modelId: 'gemini-pro-orchestrator-neon', name: 'Gemini Pro Orchestrator (Neon)' },
+      { modelId: 'claude-sonnet-5-5-thinking', name: 'Claude Sonnet 5.5 (Thinking)' },
+      { modelId: 'claude-sonnet-5-5', name: 'Claude Sonnet 5.5' },
+      { modelId: 'claude-opus-5-5-thinking', name: 'Claude Opus 5.5 (Thinking)' },
+    ]);
+    assert.strictEqual(await acp20.resolveModel('gemini-4-neon', 'xhigh'), 'gemini-4-neon-extra_high');
+    assert.strictEqual(await acp20.resolveModel('gemini-4-neon', 'minimal'), 'gemini-4-neon-minimal');
+    assert.strictEqual(await acp20.resolveModel('gemini-4-carbon', 'high'), 'gemini-4-carbon-high');
+    assert.strictEqual(await acp20.resolveModel('claude-sonnet-5-5-thinking', 'high'), 'claude-sonnet-5-5-thinking');
+    assert.strictEqual(await acp20.resolveModel('claude-sonnet-5-5'), 'claude-sonnet-5-5');
+    assert.strictEqual(await acp20.resolveModel('gemini-pro-orchestrator-neon'), 'gemini-pro-orchestrator-neon');
+    const exported20 = await acp20.modelsForApi();
+    const neonModel = exported20.find((m) => m.id === 'gemini-4-neon');
+    assert.ok(neonModel && neonModel.thinkingLevels.includes('xhigh') && neonModel.thinkingLevels.includes('minimal'));
+    const sonnetThinking = exported20.find((m) => m.id === 'claude-sonnet-5-5-thinking');
+    assert.ok(sonnetThinking && sonnetThinking.thinkingProtocol === 'adaptive');
+
+    fs.rmSync(tmpWs, { recursive: true, force: true });
+    fs.rmSync(binRoot, { recursive: true, force: true });
+    fs.rmSync(normDir1, { recursive: true, force: true });
+    fs.rmSync(normDir2, { recursive: true, force: true });
   });
 
   const failed = results.filter((r) => !r.ok);
