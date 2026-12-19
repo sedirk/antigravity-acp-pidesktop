@@ -17,6 +17,8 @@ const proxyLib = require('./lib/proxy');
 const { AcpRuntime, createLimiter, killTree, isLegacyRuntimeBin } = require('./lib/core');
 const { createGateway } = require('./lib/server');
 const { meterService } = require('./lib/meter-service');
+const { onMeterChange, validId } = require('./lib/meter-store');
+const { DEFAULT_TTL_MS } = require('./lib/observations');
 
 const SERVICE_ID = 'antigravity-acp-gateway';
 const COMMANDS = {
@@ -57,6 +59,7 @@ let acp = null;
 let limiter = null;
 let gateway = null;
 let contextMeter = null;
+let cardHints = null;
 const modelChanged = event => contextMeter?.modelChanged(event);
 let log = () => {};
 let resolvedProxy = { url: '', source: 'none', note: '尚未解析' };
@@ -220,10 +223,13 @@ async function startService({ log: providedLog } = {}) {
   const port = await gateway.listen([base, base + 1, base + 2, base + 3]);
   // Optional, local-only display. A failed private channel never stops the model gateway.
   try { contextMeter = meterService(gateway, () => pi.session.getActive()); } catch { contextMeter = null; }
+  void cardHints?.gatewayChanged();
   // 预热：先完成 ACP 握手与模型发现，避免第一条对话撞上运行时初始化的 10–20 秒
-  acp.start()
-    .then(() => acp.discover().catch(() => {}))
-    .catch((error) => log(`预热失败：${String(error.message).slice(0, 160)}`));
+  const warming = acp;
+  warming.start()
+    .then(() => acp === warming && warming.discover().catch(() => {}))
+    .catch((error) => log(`预热失败：${String(error.message).slice(0, 160)}`))
+    .finally(() => { if (acp === warming) void cardHints?.gatewayChanged(); });
   log(`服务已启动 · 配置 ${config.source} · 并发上限 ${config.concurrency > 0 ? config.concurrency : '不限'}`);
   return { port };
 }
@@ -235,6 +241,7 @@ function stopService() {
   gateway = null;
   acp = null;
   limiter = null;
+  void cardHints?.gatewayChanged();
 }
 
 async function restartService() {
@@ -545,13 +552,41 @@ let quotaInflight = null;
 function resetAuthCache() {
   cliAuthCache = { bin: '', checkedAt: 0, loggedIn: false, account: '', detail: '', checked: false };
   cliAuthInflight = null;
+  resetQuotaCache();
+}
+
+function resetQuotaCache() {
   quotaCache = { bin: '', checkedAt: 0, data: null };
   quotaInflight = null;
 }
 
 function cliExecEnv() {
   const activeProxy = refreshProxy({ force: false });
-  return proxyLib.applyToEnv(process.env, activeProxy ? activeProxy.url : '');
+  const env = proxyLib.applyToEnv(process.env, activeProxy.url);
+  env.NO_COLOR = '1';
+  return env;
+}
+
+// CLI 的原始输出可能包含 OAuth 链接。错误只报告操作和退出码，不回显到日志或面板。
+function cliError(command, error) {
+  if (error.killed) return new Error(`agy ${command} 超时，请重试`);
+  const code = Number.isInteger(error.code) ? `退出码 ${error.code}` :
+    (/^E[A-Z0-9_]+$/.test(error.code) ? error.code : '进程中断');
+  return new Error(`agy ${command} 失败（${code}）`);
+}
+
+function execCli(bin, args, timeout) {
+  const command = args.join(' ');
+  return new Promise((resolve, reject) => {
+    execFile(bin, args, {
+      cwd: path.dirname(bin), env: cliExecEnv(), windowsHide: true, timeout, maxBuffer: 2 * 1024 * 1024,
+    }, (error, stdout, stderr) => {
+      if (!error) return resolve({ stdout, stderr });
+      // 只有 login --status 的正常退出码 1 表示未登录，无法启动或超时不是未登录。
+      if (command === 'login --status' && error.code === 1 && !error.killed && !error.signal) return resolve(null);
+      reject(cliError(command, error));
+    });
+  });
 }
 
 function parseCliAuthOutput(rawText) {
@@ -559,13 +594,12 @@ function parseCliAuthOutput(rawText) {
   const m = /Signed in as\s+([^\s(]+)(?:\s*\(([^)]+)\))?/i.exec(text);
   return {
     account: m && m[1] ? m[1].trim() : '',
-    method: m && m[2] ? m[2].trim() : '',
-    detail: text.slice(0, 200),
+    detail: m ? m[0].slice(0, 200) : 'Signed in',
   };
 }
 
 /** 检查旧版 agy_acp_server 的本地凭据文件（~/.gemini/antigravity-acp/settings.json 与 acp_token.json）。 */
-function legacyAuthStatus() {
+function legacyAuthStatus({ includeProject = false } = {}) {
   const geminiHome = process.env.GEMINI_HOME || path.join(process.env.USERPROFILE || process.env.HOME || '', '.gemini');
   const dir = path.join(geminiHome, 'antigravity-acp');
   const settingsFile = path.join(dir, 'settings.json');
@@ -573,7 +607,8 @@ function legacyAuthStatus() {
   const hasSettings = fs.existsSync(settingsFile) && fs.statSync(settingsFile).size > 0;
   const hasToken = fs.existsSync(tokenFile) && fs.statSync(tokenFile).size > 0;
   let projectId = '';
-  if (hasToken) {
+  // 新版只需提示旧凭据存在，不读取旧版令牌文件。
+  if (includeProject && hasToken) {
     try {
       const data = JSON.parse(fs.readFileSync(tokenFile, 'utf8'));
       if (data && data.project_id) projectId = String(data.project_id);
@@ -593,7 +628,7 @@ function legacyAuthStatus() {
 /** 异步查询 Antigravity CLI（agy.exe login --status）的真实凭据状态，带单飞与缓存。 */
 async function refreshCliAuthStatus({ force = false } = {}) {
   const bin = config ? config.bin : configLib.defaultBin(ctx());
-  if (isLegacyRuntimeBin(bin)) return legacyAuthStatus();
+  if (isLegacyRuntimeBin(bin)) return legacyAuthStatus({ includeProject: true });
   const legacy = legacyAuthStatus();
   if (!bin || !fs.existsSync(bin)) {
     return {
@@ -618,35 +653,20 @@ async function refreshCliAuthStatus({ force = false } = {}) {
     };
   }
   if (cliAuthInflight && !force) return cliAuthInflight;
-  const runProbe = new Promise((resolve) => {
-    execFile(bin, ['login', '--status'], {
-      cwd: path.dirname(bin),
-      env: cliExecEnv(),
-      windowsHide: true,
-      timeout: 15000,
-      maxBuffer: 1024 * 1024,
-    }, (error, stdout, stderr) => {
-      const combined = `${stdout || ''}\n${stderr || ''}`.trim();
-      const parsed = parseCliAuthOutput(combined);
-      const loggedIn = !error;
-      cliAuthCache = {
-        bin,
-        checkedAt: Date.now(),
-        loggedIn,
-        account: loggedIn ? parsed.account : '',
-        detail: parsed.detail,
-        checked: true,
-      };
-      resolve({
-        loggedIn,
-        account: cliAuthCache.account,
-        detail: cliAuthCache.detail,
-        store: 'system-keychain',
-        checked: true,
-        binExists: true,
-        legacyExists: legacy.loggedIn,
-      });
-    });
+  const runProbe = execCli(bin, ['login', '--status'], 15000).then(output => {
+    const loggedIn = output !== null;
+    const { account, detail } = loggedIn
+      ? parseCliAuthOutput(`${output.stdout || ''}\n${output.stderr || ''}`)
+      : { account: '', detail: 'Signed out' };
+    // 退出、换号或强制刷新后，旧请求仍可能结束，不能回写新账号的缓存。
+    if (cliAuthInflight === runProbe) {
+      if (!loggedIn || account !== cliAuthCache.account || bin !== cliAuthCache.bin) resetQuotaCache();
+      cliAuthCache = { bin, checkedAt: Date.now(), loggedIn, account, detail, checked: true };
+    }
+    return { loggedIn, account, detail, store: 'system-keychain', checked: true, binExists: true, legacyExists: legacy.loggedIn };
+  }, error => {
+    if (cliAuthInflight === runProbe) resetAuthCache();
+    throw error;
   }).finally(() => {
     if (cliAuthInflight === runProbe) cliAuthInflight = null;
   });
@@ -657,7 +677,7 @@ async function refreshCliAuthStatus({ force = false } = {}) {
 /** 同步读取当前认证快照（热路径零阻塞；agy.exe 首次未命中缓存时后台异步刷新）。 */
 function authStatus() {
   const bin = config ? config.bin : configLib.defaultBin(ctx());
-  if (isLegacyRuntimeBin(bin)) return legacyAuthStatus();
+  if (isLegacyRuntimeBin(bin)) return legacyAuthStatus({ includeProject: true });
   const legacy = legacyAuthStatus();
   if (!bin || !fs.existsSync(bin)) {
     return {
@@ -717,7 +737,7 @@ async function loginGoogle() {
     return { ok: false, error: msg };
   }
   if (!isLegacyRuntimeBin(bin)) {
-    await toast('正在启动 Antigravity CLI 授权，将自动调起系统浏览器…', 'info');
+    await toast('正在启动 Antigravity CLI 登录，如浏览器打开，请完成授权。', 'info');
     try {
       log('登录请求：执行 agy.exe login');
       await new Promise((resolve, reject) => {
@@ -725,33 +745,31 @@ async function loginGoogle() {
           cwd: path.dirname(bin),
           env: cliExecEnv(),
           windowsHide: true,
-          stdio: ['ignore', 'pipe', 'pipe'],
+          stdio: 'ignore',
         });
-        let stderr = '';
-        let stdout = '';
         const timer = setTimeout(() => {
           try { killTree(child.pid); } catch { /* ignore */ }
           reject(new Error('Google 登录超时（180 秒），请重试'));
         }, 180000);
-        child.stdout.on('data', (chunk) => { stdout += chunk.toString('utf8'); if (stdout.length > 4096) stdout = stdout.slice(-4096); });
-        child.stderr.on('data', (chunk) => { stderr += chunk.toString('utf8'); if (stderr.length > 4096) stderr = stderr.slice(-4096); });
-        child.once('error', (err) => { clearTimeout(timer); reject(err); });
+        child.once('error', (err) => { clearTimeout(timer); reject(cliError('login', err)); });
         child.once('exit', (code) => {
           clearTimeout(timer);
-          if (code === 0) resolve({ stdout, stderr });
-          else reject(new Error((stderr || stdout || `agy login 退出码 ${code}`).trim().slice(0, 300)));
+          if (code === 0) resolve();
+          else reject(cliError('login', { code }));
         });
       });
-      quotaCache = { bin: '', checkedAt: 0, data: null };
+      resetAuthCache();
       const auth = await refreshCliAuthStatus({ force: true });
-      log(`Antigravity CLI OAuth 授权完成：loggedIn=${auth.loggedIn}`);
+      if (!auth.loggedIn) throw new Error('登录命令已结束，但 CLI 未确认登录。请在浏览器完成授权后刷新认证状态。');
+      log('Antigravity CLI 已确认登录');
       if (acp) {
         try {
           acp.restart('Google OAuth 登录完成');
           acp.start().then(() => acp.discover({ force: true }).catch(() => {})).catch(() => {});
         } catch { /* ignore */ }
       }
-      await toast('Google 账号授权成功！凭据已保存至系统凭据存储，可直接在 PI-Desktop 中使用。', 'info');
+      await toast('Antigravity CLI 已确认 Google 账号登录。', 'info');
+      void cardHints?.gatewayChanged();
       return { ok: true, ...auth };
     } catch (error) {
       const errText = error && error.message ? error.message : String(error);
@@ -774,9 +792,11 @@ async function loginGoogle() {
     log('登录请求：发送 authenticate (oauth-personal)');
     await acp.request('authenticate', { method_id: 'oauth-personal' }, 180000);
     const auth = authStatus();
+    if (!auth.loggedIn) throw new Error('旧版运行时尚未确认登录，请完成授权后刷新认证状态。');
     log(`Google OAuth 授权完成：loggedIn=${auth.loggedIn}`);
     await toast('Google 账号授权成功！凭据已保存，可直接在 PI-Desktop 中使用。', 'info');
     try { await acp.discover(); } catch { /* ignore */ }
+    void cardHints?.gatewayChanged();
     return { ok: true, ...auth };
   } catch (error) {
     const errText = error && error.message ? error.message : String(error);
@@ -805,25 +825,16 @@ async function logoutGoogle() {
   }
   try {
     log('登出请求：执行 agy.exe logout');
-    await new Promise((resolve, reject) => {
-      execFile(bin, ['logout'], {
-        cwd: path.dirname(bin),
-        env: cliExecEnv(),
-        windowsHide: true,
-        timeout: 20000,
-        maxBuffer: 1024 * 1024,
-      }, (error, stdout, stderr) => {
-        if (error) reject(new Error((stderr || stdout || error.message || 'agy logout 失败').trim().slice(0, 300)));
-        else resolve({ stdout, stderr });
-      });
-    });
+    await execCli(bin, ['logout'], 20000);
     resetAuthCache();
-    cliAuthCache = { bin, checkedAt: Date.now(), loggedIn: false, account: '', detail: 'Signed out', checked: true };
     if (acp) {
       try { acp.restart('用户退出登录'); } catch { /* ignore */ }
     }
+    const auth = await refreshCliAuthStatus({ force: true });
+    if (auth.loggedIn) throw new Error('CLI 仍显示已登录，请刷新认证状态后重试。');
     await toast('已退出 Google 账号并清除 Antigravity CLI 本地凭据。', 'info');
-    return { ok: true, ...authStatus() };
+    void cardHints?.gatewayChanged();
+    return { ok: true, ...auth };
   } catch (error) {
     const errText = error && error.message ? error.message : String(error);
     log(`Antigravity CLI 退出登录失败：${errText}`);
@@ -846,37 +857,25 @@ async function fetchQuota({ force = false } = {}) {
     return quotaCache.data;
   }
   if (quotaInflight && !force) return quotaInflight;
-  const runUsage = new Promise((resolve) => {
-    execFile(bin, ['usage', '--json'], {
-      cwd: path.dirname(bin),
-      env: cliExecEnv(),
-      windowsHide: true,
-      timeout: 25000,
-      maxBuffer: 2 * 1024 * 1024,
-    }, (error, stdout, stderr) => {
-      if (error) {
-        const msg = String(stderr || stdout || error.message || '查询配额失败').trim().slice(0, 300);
-        resolve({ ok: false, error: msg });
-        return;
-      }
-      try {
-        const raw = String(stdout || '').trim();
-        const parsed = JSON.parse(raw);
-        const data = (parsed && parsed.command && parsed.command.data) || {};
-        const groups = Array.isArray(data.groups) ? data.groups : [];
-        const result = {
-          ok: true,
-          checkedAt: Date.now(),
-          description: typeof data.description === 'string' ? data.description : '',
-          groups,
-          text: typeof parsed.response === 'string' ? parsed.response : '',
-        };
-        quotaCache = { bin, checkedAt: result.checkedAt, data: result };
-        resolve(result);
-      } catch (parseErr) {
-        resolve({ ok: false, error: `解析配额响应失败：${String(parseErr && parseErr.message).slice(0, 160)}` });
-      }
-    });
+  const runUsage = execCli(bin, ['usage', '--json'], 25000).then(({ stdout }) => {
+    let parsed;
+    try { parsed = JSON.parse(String(stdout || '').trim()); }
+    catch { return { ok: false, error: '解析配额响应失败：agy usage 未返回有效 JSON' }; }
+    const data = parsed?.command?.data;
+    if (!Array.isArray(data?.groups) && typeof parsed?.response !== 'string') {
+      return { ok: false, error: 'agy usage 未返回配额信息，请检查登录状态' };
+    }
+    const result = {
+      ok: true,
+      checkedAt: Date.now(),
+      description: typeof data?.description === 'string' ? data.description : '',
+      groups: Array.isArray(data?.groups) ? data.groups : [],
+      text: typeof parsed.response === 'string' ? parsed.response : '',
+    };
+    if (quotaInflight === runUsage) quotaCache = { bin, checkedAt: result.checkedAt, data: result };
+    return result;
+  }, error => {
+    return { ok: false, error: error.message };
   }).finally(() => {
     if (quotaInflight === runUsage) quotaInflight = null;
   });
@@ -1100,6 +1099,7 @@ async function onPanelInvoke(channel, payload) {
     if (!result.ok) return result;
     reloadConfig();
     refreshProxy();
+    if (result.changed.some(key => ['bin', 'proxyMode', 'proxy'].includes(key))) resetAuthCache();
     if (!gateway || runtimeSwapping) return { ...result, restarted: false };
     try {
       const started = await restartService();
@@ -1141,6 +1141,7 @@ async function onPanelInvoke(channel, payload) {
     try {
       const result = gateway.restartRuntime('panel');
       log(`面板请求重启运行时：${JSON.stringify(result)}`);
+      void cardHints?.gatewayChanged();
       return { ok: true, ...result };
     } catch (error) {
       return { ok: false, error: String(error.message).slice(0, 300) };
@@ -1180,6 +1181,7 @@ async function onPanelInvoke(channel, payload) {
     if (!gateway) return { ok: false, error: '网关未运行' };
     try {
       const res = await gateway.recycleSessions();
+      void cardHints?.gatewayChanged();
       return { ok: true, ...res };
     } catch (error) {
       return { ok: false, error: String(error.message).slice(0, 300) };
@@ -1190,6 +1192,50 @@ async function onPanelInvoke(channel, payload) {
 // ---------------------------------------------------------------- 0.24.0 原生会话上下文卡片
 
 const CONTEXT_CARD_ID = 'antigravity-acp-status';
+
+// 0.25 refreshes are hints only. The host checks selection/scope and coalesces
+// bursts. A missing 0.24 API or rejected hint must never block the gateway.
+function createCardHints(pi) {
+  let disposed = false;
+  async function refresh(sessionId) {
+    try {
+      if (!disposed && validId(sessionId) && typeof pi?.ui?.refreshContextCard === 'function') {
+        await pi.ui.refreshContextCard(CONTEXT_CARD_ID, sessionId);
+      }
+    } catch { /* selection/scope changed */ }
+  }
+  // Batch bursts on a fixed timer, not a sliding debounce: long streams must
+  // keep updating, and the last committed observation must stay visible.
+  const pending = new Set();
+  let timer;
+  const unsubscribe = onMeterChange(sessionId => {
+    if (disposed || typeof pi?.ui?.refreshContextCard !== 'function') return;
+    pending.add(sessionId);
+    if (timer) return;
+    timer = setTimeout(() => {
+      timer = undefined;
+      const ids = [...pending];
+      pending.clear();
+      for (const id of ids) void refresh(id);
+    }, 150);
+    timer.unref?.();
+  });
+  return {
+    // Global gateway state affects the visible card. Meter writes instead
+    // always use their own PI session id, never an ACP SID or the active tab.
+    async gatewayChanged() {
+      try {
+        if (disposed || typeof pi?.ui?.refreshContextCard !== 'function') return;
+        await refresh((await pi.session?.getActive?.())?.sessionId);
+      } catch { /* no active local session */ }
+    },
+    dispose() { disposed = true; unsubscribe(); clearTimeout(timer); pending.clear(); },
+  };
+}
+
+function sampleTime(at, zh) {
+  return Number.isSafeInteger(at) && at > 0 ? new Date(at).toLocaleString(zh ? 'zh-CN' : 'en-US', { hour12: false }) : '';
+}
 
 function isZhLocale(locale) {
   return !locale || /^zh\b/i.test(String(locale));
@@ -1258,13 +1304,21 @@ function onContextCardItems(input) {
     });
   }
 
-  const sample = contextMeter && typeof input.sessionId === 'string'
+  const sample = contextMeter && validId(input.sessionId)
     ? contextMeter.peekSession(input.sessionId)
     : null;
   if (sample) {
+    const now = Date.now();
+    const expired = zh ? ' · 已过期' : ' · Expired';
+    const lastSample = zh ? '上次采样' : 'Last sample';
     if (sample.budget) {
       const { tokens, limit, autoCompactAt } = sample.budget;
       const pct = Math.round((100 * tokens) / limit);
+      const stale = sample.budgetStale || sample.sampledAt + DEFAULT_TTL_MS <= now;
+      const c = sample.compaction;
+      const comparison = Number.isSafeInteger(c?.before) && Number.isSafeInteger(c.after)
+        ? `${zh ? 'PI 压缩' : 'PI compaction'} ${formatCardCount(c.before, zh)} → ${formatCardCount(c.after, zh)} (${sampleTime(c.sampledAt, zh)})`
+        : '';
       const compactPart = autoCompactAt === null
         ? (zh ? '自动压缩已关闭' : 'Auto-compact off')
         : Number.isSafeInteger(autoCompactAt) && autoCompactAt > 0
@@ -1273,26 +1327,30 @@ function onContextCardItems(input) {
       const detailParts = [
         `${formatCardCount(tokens, zh)} / ${formatCardCount(limit, zh)} tokens`,
         compactPart,
+        comparison,
+        sample.sampledAt && `${lastSample} ${sampleTime(sample.sampledAt, zh)}`,
         sample.modelId,
       ].filter(Boolean);
       rows.push({
         id: 'pi-budget',
-        title: zh ? `PI 输入预算估算 · ${pct}%` : `PI budget estimate · ${pct}%`,
+        title: (zh ? `PI 输入预算估算 · ${pct}%` : `PI budget estimate · ${pct}%`) + (stale ? expired : ''),
         detail: detailParts.join(' · '),
-        status: (Number.isSafeInteger(autoCompactAt) && tokens >= autoCompactAt) ? 'running' : 'completed',
+        status: stale ? 'idle' : (Number.isSafeInteger(autoCompactAt) && tokens >= autoCompactAt) ? 'running' : 'completed',
         onSelect: 'open_config',
       });
     }
     if (sample.upstream) {
       const { used, size } = sample.upstream;
+      const stale = sample.upstreamStale || (sample.upstreamExpiresAt ?? sample.expiresAt) <= now;
+      const at = sampleTime(sample.upstreamSampledAt ?? sample.sampledAt, zh);
       const ratioText = size
         ? `${formatCardCount(used, zh)} / ${formatCardCount(size, zh)} tokens`
         : `${formatCardCount(used, zh)} tokens`;
       rows.push({
         id: 'acp-upstream',
-        title: zh ? `ACP 上游实测水位` : `ACP upstream context`,
-        detail: `${ratioText} · ${sample.modelId}`,
-        status: 'completed',
+        title: (zh ? 'ACP 上游实测水位' : 'ACP upstream context') + (stale ? expired : ''),
+        detail: `${ratioText} · ${lastSample} ${at} · ${sample.modelId}`,
+        status: stale ? 'idle' : 'completed',
         onSelect: 'open_config',
       });
     }
@@ -1336,6 +1394,8 @@ module.exports = {
 
     reloadConfig();
     refreshProxy();
+    cardHints?.dispose();
+    cardHints = createCardHints(pi);
     pi.events?.on?.('session:modelChanged', modelChanged);
     reapOrphans();
     pi.services.register({
@@ -1367,6 +1427,8 @@ module.exports = {
 
   async onUnload() {
     pi?.events?.off?.('session:modelChanged', modelChanged);
+    cardHints?.dispose();
+    cardHints = null;
     try { unregisterCommands(); } catch { /* ignore */ }
     stopService();
   },
@@ -1383,6 +1445,7 @@ module.exports = {
     setAcp: (value) => { acp = value; },
     setGateway: (value) => { gateway = value; },
     setContextMeter: (value) => { contextMeter = value; },
+    createCardHints,
     reloadConfig,
     startService,
     stopService,

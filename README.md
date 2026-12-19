@@ -18,6 +18,10 @@
 
 ---
 
+**2.6.2（登录修复）：** 修复 `proxyLib.applyToEnv is not a function` 导致的认证检测、登录、退出和配额查询失败。已有 `agy.exe 1.5.32` 的用户只需更新插件，无需重新下载运行时或清理凭据。
+
+**2.6.1（适配 PI-Desktop 0.25，仍兼容 `>=0.24.0`）：** 识别轮中、Codex 和插件检查点，隔离无摘要新窗口，连续压缩时去重旧摘要。修复轮中切模后的计量、过期快照和非桥接 Responses 推理分段；支持时主动刷新会话卡片。超长检查点仅在本次网关请求中摘录，不改写历史。详见[预算保护与长会话恢复](docs/CONTEXT-METER.md)。
+
 **2.6.0（最低要求 PI-Desktop `>=0.24.0`，默认运行时升级至官方 Antigravity CLI `1.5.32` / `agy.exe`）：** 官方运行时全面迁移至统一 Go 单文件 **Antigravity CLI（`agy.exe` `1.5.32`）**，以单进程 `agy acp` + `eagerMcpServers` 直连桥接模式运行（建会话提速约 5 倍、消除每会话独立 worker 进程内存开销，同时向下兼容旧版 `agy_acp_server.exe`）；面板新增 **一键退出登录（`agy logout`）** 与 **官方模型配额查询（`agy usage --json`）**，并适配 `1.5.32` 最新 20 变体模型目录（含 `gemini-4-neon`、`gemini-4-hydrogen`、`gemini-pro-orchestrator-neon`、`claude-sonnet-5-5` / `claude-opus-5-5` 等）。**从 `2.5.x` 旧版运行时升级的用户**：新版 `agy.exe` 使用独立的系统凭据存储，一键升级运行时后在面板点击一次「登录 Google」即可继续使用（原有对话与方案 A 终态水位 / 原生会话上下文浮卡保持兼容）。读数口径说明见[会话上下文浮卡与水位读数](docs/CONTEXT-METER.md)与[用量映射合同](docs/USAGE-MAPPING.md)。
 
 ## 📑 目录
@@ -103,7 +107,7 @@ flowchart TD
 
 ### 1. 安装插件
 
-1. 前往 [Releases 发布页面](https://github.com/sedirk/antigravity-acp-pidesktop/releases) 下载最新版本的 `.piplug` 安装包（如 `local.antigravity-acp-2.6.0.piplug`）。
+1. 前往 [Releases 发布页面](https://github.com/sedirk/antigravity-acp-pidesktop/releases) 下载最新版本的 `.piplug` 安装包（如 `local.antigravity-acp-2.6.2.piplug`）。
 2. 在 **PI-Desktop** 中打开 **设置** → **插件**。
 3. 点击右上角 **从本地安装**，选择刚下载的 `.piplug` 文件。
 4. 安装完成后，插件后台将自动初始化并在默认端口 `41910` 启动网关服务。
@@ -114,9 +118,10 @@ flowchart TD
 
 1. **打开控制台**：在 PI-Desktop 右侧边栏中点击 **Antigravity ACP** 图标（或在插件详情中点击“打开控制台”）。
 2. **下载 / 升级运行时**：若“运行时状态”显示未就绪或仍为旧版 `agy_acp_server`，点击顶部 **一键下载 / 升级 Antigravity CLI** 按钮，网关将自动下载官方 `agy.exe 1.5.32`（主源约 100 MB，含备用源回退）并完成 SHA-256 校验与原子切换。
-3. **Google 授权登录与配额查看**：点击 **登录 Google**，系统将调用 `agy login` 调起默认浏览器完成 Google 官方 OAuth 授权；授权后可在面板直接查看官方配额（`agy usage --json`）或随时一键退出登录（`agy logout`）。
+3. **登录与配额**：点击 **刷新认证状态**。若显示已授权，可直接查看官方配额（`agy usage --json`）；若未登录，点击 **登录 Google 账号**，在系统浏览器中完成授权。插件会用 `agy login --status` 复核登录结果。
 
 > [!TIP]
+> - **切换账号**：若已有登录状态且点击「重新登录」未弹出浏览器，请先点「退出登录」并确认，再点击「登录 Google 账号」。只有主动退出才会调用 `agy logout`，清除 CLI 保存的当前登录凭据。
 > - **从 `2.5.x` 升级提醒**：旧版 `agy_acp_server.exe` 凭据保存在 `~/.gemini/antigravity-acp/`，新版 `agy.exe` 使用独立的系统凭据库。升级运行时后在面板重新点击一次「登录 Google」即可（插件会自动提示）。
 > - 插件右侧边栏内置了**一键刷新检测**与**自动检测就绪**机制，控制台打开时会自动探活，无需反复重启软件。
 
@@ -140,7 +145,7 @@ flowchart TD
 
 > [!NOTE]
 > **PI-Desktop `0.24.0+` 原生适配说明**：
-> - `v2.6.0` 要求 **PI-Desktop `>=0.24.0`**，无需任何宿主补丁即可完整运行。宿主已原生合入 `contextRequestId` 进程内请求配对与 `getContextUsage().autoCompactAt` 自动压缩线（`#2451`），`v2.3.0` 时代的可选宿主补丁已下线。
+> - `v2.6.2` 要求 **PI-Desktop `>=0.24.0`**，不需要宿主补丁。沿用 `contextRequestId` 请求配对与 `getContextUsage().autoCompactAt` 自动压缩线（`#2451`）；`refreshContextCard` 仅在宿主提供时使用。
 > - 输入框右下角仅保留 PI-Desktop 原生单圆环；启用 `ui.contextCards` 与 `agent.extension` 权限后，对话右上角的**原生会话上下文卡片**会自动按当前会话展示网关状态、PI 输入预算估算 / 自动压缩线与 ACP 上游实测水位，也可随时运行 `/acp-context` 查看。
 > - 扩展内保留的 `before_provider_request` 只读监听会自动向 `0.24.0` 前台缓存预热（`#2545`）标记不透明前缀钩子，防止有状态 ACP 会话在空闲时被误重放额外轮次。
 

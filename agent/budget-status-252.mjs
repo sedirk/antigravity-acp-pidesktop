@@ -4,14 +4,20 @@
 // foreground cache warming (PR #2545), protecting stateful ACP sessions from idle prefix replays.
 // Feeds /acp-context and the 0.24.0 native session context card without flickering drops between steps.
 import { endpoint, receiptURL, readReceipt } from './receipt.mjs';
+import { checkpointPlan } from './checkpoint-budget.mjs';
 import meterLink from '../lib/meter-link.js';
+import observations from '../lib/observations.js';
 
 const sendMeter = meterLink.publisher();
 const fmt = (n) => n.toLocaleString('en-US');
+const stamp = (t) => new Date(t).toLocaleString('zh-CN', { hour12: false });
 
 function meter(s, phase, b, extra) {
   const m = s?.meter;
   if (!m) return Promise.resolve();
+  // The IPC publisher coalesces queued revisions. A routine agent_settled must
+  // not replace a queued compact result before it reaches the display store.
+  if (phase === 'sample' && !extra?.afterCompact && m.terminal) return m.terminal;
   const sampledAt = Date.now();
   m.next = sampledAt + 5000;
   const budgetPayload = phase === 'sample' && b
@@ -35,10 +41,16 @@ function meter(s, phase, b, extra) {
       phase,
       ...(extra?.afterCompact === true ? { afterCompact: true } : {}),
       ...(extra?.clearUpstream === true ? { clearUpstream: true } : {}),
+      ...(extra?.clearUpstream && s.before ? { beforeTokens: s.before.tokens } : {}),
       ...(budgetPayload ? { budget: budgetPayload } : {}),
     });
     if (p && typeof p.then === 'function') pending = p;
   } catch { /* best-effort local IPC */ }
+  if (extra?.afterCompact) {
+    m.terminal = pending;
+    const done = () => { if (m.terminal === pending) m.terminal = undefined; };
+    pending.then(done, done);
+  }
   if (phase === 'drop') s.meter = undefined;
   return pending;
 }
@@ -100,6 +112,7 @@ function forget(s) {
   s.confirmed = undefined;
   s.sample = undefined;
   s.before = undefined;
+  s.compaction = undefined;
   s.savedUrl = undefined;
   s.savedSample = undefined;
   s.compacting = false;
@@ -110,15 +123,17 @@ const invocation = (e) => (Number.isSafeInteger(e?.contextRequestId) && e.contex
 
 function expectHeaders(s, k, e) {
   const id = invocation(e);
-  s.expect = id !== undefined && !s.compacting && !s.ended ? { k, id } : undefined;
+  // Since 0.25 one durable turn may span several models. Freeze the request
+  // boundary here, never at response time (old headers may arrive late).
+  s.expect = id !== undefined && !s.compacting && !s.ended ? { k, id, turnAt: Date.now() } : undefined;
 }
 
 function takeHeaders(s, k, e) {
   const id = invocation(e);
   const slot = s.expect;
-  if (id === undefined || !slot || slot.k !== k || slot.id !== id) return false;
+  if (id === undefined || !slot || slot.k !== k || slot.id !== id) return;
   s.expect = undefined;
-  return true;
+  return slot;
 }
 
 export default function register(pi) {
@@ -159,7 +174,7 @@ export default function register(pi) {
   }
 
   async function read(ctx, s, atEnd = false) {
-    if (!s?.url || !own(ctx, s)) return;
+    if (!s?.url || !own(ctx, s) || s.meter?.expiresAt <= Date.now()) return;
     const token = s.ticket;
     let r = await fetchOnce(s);
     if (!active(ctx, s, token)) return;
@@ -169,8 +184,12 @@ export default function register(pi) {
       if (!active(ctx, s, token)) return;
     }
     if (!r) return;
+    const now = Date.now();
+    if (r.issuedAt && s.meter) s.meter.expiresAt = r.issuedAt + observations.DEFAULT_TTL_MS;
+    if (s.meter?.expiresAt <= now) return;
     const obs = r.sample;
-    if (s.sample?.used !== obs?.used || s.sample?.size !== obs?.size) s.sample = obs;
+    if (!obs) s.sample = undefined;
+    else if (s.sample?.used !== obs.used || s.sample?.size !== obs.size) s.sample = { ...obs, sampledAt: now };
   }
 
   pi.on('session_start', (_e, ctx) => {
@@ -178,13 +197,12 @@ export default function register(pi) {
     if (!id) return;
     const old = sessions.get(id);
     if (old) forget(old);
-    sessions.set(id, { owner, ticket: 0, ended: false, compacting: false, turnAt: 0 });
+    sessions.set(id, { owner, ticket: 0, ended: false, compacting: false });
   });
 
   pi.on('agent_start', (_e, ctx) => {
     const s = state(ctx);
     if (!s) return;
-    s.turnAt = Date.now();
     s.expect = undefined;
     // Keep the last confirmed reading steady while the next turn starts;
     // model switches still drop immediately via current(ctx, s) -> forget(s).
@@ -193,15 +211,34 @@ export default function register(pi) {
     s.compacting = false;
   });
 
+  pi.on('context', async (e, ctx) => {
+    const s = state(ctx);
+    if (!s || s.compacting || s.ended || ctx.signal?.aborted || !Array.isArray(e?.messages)) return;
+    const k = key(ctx.model);
+    if (!k || !e.messages.some(m => m?.role === 'compactionSummary')) return;
+    const plan = checkpointPlan(e.messages, budget(ctx));
+    if (!plan) return;
+    if (s.confirmed !== k) {
+      // Cold start: validate ownership without claiming a receipt for the UI.
+      const url = endpoint(ctx.model);
+      if (!url || url.protocol !== 'http:' || !/^\/(?:v1\/?)?$/.test(url.pathname)) return;
+      const ticket = s.ticket;
+      if (await meterLink.gatewayOrigin() !== url.origin) return;
+      if (state(ctx) !== s || ticket !== s.ticket || ctx.signal?.aborted || s.compacting || s.ended || key(ctx.model) !== k) return;
+    }
+    return plan();
+  });
+
   // No payload read, altered or returned; also prevents 0.24.0 idle cache warming from replaying stateful ACP turns.
   pi.on('before_provider_request', (e, ctx) => {
     const s = state(ctx);
-    if (!s) return;
-    if (!s.turnAt) s.turnAt = Date.now();
+    // An inline summary may use a different binding. Do not reset the gate
+    // via current() or pair its headers as the next ordinary request.
+    if (!s || s.compacting || s.ended) return;
     const k = current(ctx, s);
     if (!k) return;
     expectHeaders(s, k, e);
-    if (s.ended || s.compacting || !own(ctx, s)) return;
+    if (!own(ctx, s)) return;
     invalidate(s);
     s.sample = undefined;
   });
@@ -210,7 +247,8 @@ export default function register(pi) {
     const s = state(ctx);
     const k = key(e?.model);
     if (!s || !k) return;
-    if (!takeHeaders(s, k, e) || s.ended || ctx.signal?.aborted || s.compacting || current(ctx, s) !== k) return;
+    const request = takeHeaders(s, k, e);
+    if (!request || s.ended || ctx.signal?.aborted || s.compacting || current(ctx, s) !== k) return;
     const marked = Number.isInteger(e.response?.status)
       && e.response.status >= 200
       && e.response.status < 300
@@ -233,11 +271,14 @@ export default function register(pi) {
         provider: ctx.model.provider,
         model: ctx.model.id,
         receipt: url.pathname.split('/').at(-1),
-        turnAt: s.turnAt || Date.now(),
+        turnAt: request.turnAt,
+        expiresAt: request.turnAt + observations.DEFAULT_TTL_MS,
         revision: 0,
         next: 0,
       };
       sent = sample(ctx, s);
+    } else {
+      void meter(s, 'drop');
     }
     return Promise.all([sent, read(ctx, s)]).then(() => undefined);
   });
@@ -305,8 +346,12 @@ export default function register(pi) {
     s.savedUrl = undefined;
     s.savedSample = undefined;
     if (own(ctx, s)) {
+      invalidate(s);
       s.sample = undefined;
-      if (s.meter) void meter(s, 'sample', budget(ctx), { afterCompact: true, clearUpstream: true });
+      const after = budget(ctx);
+      s.compaction = { before: s.before, after, sampledAt: Date.now() };
+      if (s.meter) void meter(s, 'sample', after, { afterCompact: true, clearUpstream: true });
+      s.before = undefined;
     } else {
       void meter(s, 'drop');
     }
@@ -322,7 +367,8 @@ export default function register(pi) {
       if (s.savedSample !== undefined) s.sample = s.savedSample;
       s.savedUrl = undefined;
       s.savedSample = undefined;
-      if (s.meter) void meter(s, 'sample', budget(ctx), { afterCompact: true });
+      if (s.meter) void meter(s, 'sample', s.before ?? budget(ctx), { afterCompact: true });
+      s.before = undefined;
     } else {
       s.savedUrl = undefined;
       s.savedSample = undefined;
@@ -372,10 +418,15 @@ export default function register(pi) {
       ];
       if (b?.at === null) rows.push('自动压缩：已关闭');
       else if (b?.at) rows.push(`自动压缩线：${fmt(b.at)}`);
-      if (s.before) rows.push(`上次压缩前采样：${fmt(s.before.tokens)} / ${fmt(s.before.limit)}`);
+      const c = s.compaction;
+      if (c?.before) {
+        const after = c.after ? ` → ${fmt(c.after.tokens)}` : '';
+        rows.push(`上次压缩前采样：${fmt(c.before.tokens)}${after} tokens（PI · ${stamp(c.sampledAt)}）`);
+      }
+      const expired = s.meter?.expiresAt <= Date.now();
       rows.push(
         o
-          ? `上游实测（本请求最近一次 ACP 水位）：${fmt(o.used)}${o.size ? ` / ${fmt(o.size)}` : ''}`
+          ? `上游实测（ACP 上次采样 ${stamp(o.sampledAt)}${expired ? ' · 已过期' : ''}）：${fmt(o.used)}${o.size ? ` / ${fmt(o.size)}` : ''}`
           : '上游实测：本请求尚无可归属的 ACP 水位',
       );
       ctx.ui?.notify?.(rows.join('\n'));

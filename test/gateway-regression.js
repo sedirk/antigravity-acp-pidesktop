@@ -49,6 +49,28 @@ async function main() {
     await check('empty tool turn is nudged in the same session, then reported empty',async()=>{plan.push({updates:[tool]},{updates:[tool]},{updates:[tool]});const before=calls.length;const r=await request('a');const prompts=calls.slice(before).filter(c=>c[0]==='session/prompt');assert.equal(r.status,502);assert.equal(r.body.error.code,'EMPTY_RESPONSE');assert.equal(prompts.length,3,'one turn plus two same-session nudges');assert.equal(calls.slice(before).filter(c=>c[0]==='session/new').length,0,'must not switch session');assert.equal(calls.slice(before).filter(c=>c[0]==='session/close').length,0,'must not close the session');assert.ok(prompts.slice(1).every(p=>JSON.stringify(p[1].prompt).includes('没有输出正文')),'nudge text sent in same session');});
     await check('nudge recovers a final answer without replaying tools',async()=>{plan.push({updates:[tool]},{updates:[text('recovered answer'),usage]});const before=calls.length;const r=await request('a');assert.equal(r.status,200);assert.equal(r.body.output[0].content[0].text,'recovered answer');assert.equal(calls.slice(before).filter(c=>c[0]==='session/prompt').length,2);assert.equal(calls.slice(before).filter(c=>c[0]==='session/new').length,0);});
     await check('stream delta and final reasoning agree; output indexes agree',async()=>{plan.push({updates:[text('before'),tool,text('after'),usage]});const events=await request('a',true);const final=events.find(e=>e.type==='response.completed').response;const reasoning=events.filter(e=>e.type==='response.reasoning_summary_text.delta').map(e=>e.delta).join('');assert.equal(final.output[1].summary[0].text,reasoning);for(const e of events.filter(e=>e.type==='response.output_item.added'))assert.equal(final.output[e.output_index].id,e.item.id);assert.equal(final.output[0].content[0].text,'before\n\nafter');});
+    await check('non-bridged Responses closes each reasoning segment once and keeps SSE indexes in the final envelope', async () => {
+      const think = value => ({ sessionUpdate: 'agent_thought_chunk', content: { type: 'text', text: value } });
+      for (const stopReason of ['end_turn', 'max_tokens']) {
+        plan.push({ updates: [think('one'), think('-extra'), text('a'), text('b'), think('two'), text('c'), text('d')], result: { stopReason } });
+        const events = await request('a', true);
+        const final = events.find(e => e.type === (stopReason === 'end_turn' ? 'response.completed' : 'response.incomplete')).response;
+        const added = events.filter(e => e.type === 'response.output_item.added');
+        const done = events.filter(e => e.type === 'response.output_item.done');
+        assert.deepEqual(added.map(e => [e.output_index, e.item.type]), [[0, 'reasoning'], [1, 'message'], [2, 'reasoning']]);
+        assert.equal(new Set(added.map(e => e.item.id)).size, 3);
+        assert.equal(done.length, 3);
+        assert.equal(final.output.length, 3);
+        for (const { item, output_index: index } of added) {
+          assert.equal(final.output[index].id, item.id);
+          assert.deepEqual(done.filter(e => e.output_index === index).map(e => e.item), [final.output[index]]);
+          for (const frame of events.filter(e => e.item_id === item.id)) assert.equal(frame.output_index, index);
+        }
+        assert.deepEqual(events.filter(e => e.type === 'response.reasoning_summary_part.done').map(e => e.part.text), ['one-extra', 'two']);
+        assert.deepEqual(final.output.filter(item => item.type === 'reasoning').map(item => item.summary[0].text), ['one-extra', 'two']);
+        assert.equal(final.output[1].content[0].text, 'abcd');
+      }
+    });
     await check('tool progress reports each call once and stays short',async()=>{
       const long='[Codex] • 运行命令: utf8 = [System.Text.Encoding]::UTF8; Console::OutputEncoding = $utf8; Get-ChildItem -Recurse';
       plan.push({updates:[
@@ -107,7 +129,8 @@ async function main() {
       const notes=events.filter(e=>e.type==='response.reasoning_summary_text.delta').map(e=>e.delta).join('');
       assert.ok(notes.includes('invoke_subagent research') || logs.some(l=>l.includes('后台子任务仍在运行')),'tracks background subagent without cancelling: '+notes);
       const final=events.find(e=>e.type==='response.completed').response;
-      assert.ok(final.output[0].content[0].text.includes('subagent done'));
+      // Tool progress can open a reasoning item before the first assistant delta.
+      assert.ok(final.output.find(item => item.type === 'message').content[0].text.includes('subagent done'));
     });
 
     await check('bridged: runtime tool call becomes tool_calls, result feeds back, stream continues', async () => {
@@ -1915,6 +1938,150 @@ async function main() {
       } finally {
         gw.close();
         try { fs.rmSync(dir, { recursive: true, force: true }); } catch { /* ignore */ }
+      }
+    });
+
+    await check('0.25 ACP resets, parked checkpoints, consecutive fresh windows, disk reload, delta and model switching', async () => {
+      const dir = fs.mkdtempSync(path.join(process.env.PI_SCRATCH_DIR || require('node:os').tmpdir(), 'gateway-window-'));
+      const cfg = { ...config, source: path.join(dir, 'config.json') };
+      const prompts = [], closed = [], loaded = [], switches = [], released = [];
+      let gw, url, mcp, n = 0, park = false;
+      const mock = {
+        ...acp, policyBySession: new Map(), notify: () => {}, cwdFor: async () => dir,
+        request: async (method, params) => {
+          const sid = params.sessionId;
+          if (method === 'session/new' || method === 'session/load') {
+            if (params.mcpServers?.[0]?.url) mcp = params.mcpServers[0].url;
+            if (method === 'session/load') loaded.push(sid);
+            return { sessionId: sid || `win-${++n}`, models: { currentModelId: 'test' } };
+          }
+          if (method === 'session/set_model') switches.push([sid, params.modelId]);
+          if (method === 'session/close') closed.push(sid);
+          if (method !== 'session/prompt') return {};
+          prompts.push({ sid, prompt: params.prompt.map(b => b.text || '').join('\n'), policy: mock.policyBySession.get(sid) });
+          if (park) {
+            park = false;
+            const refill = await fetch(mcp, { method: 'POST', headers: { 'content-type': 'application/json' },
+              body: JSON.stringify({ jsonrpc: '2.0', id: n, method: 'tools/call', params: { name: 'Read', arguments: { path: 'pending.js' } } }) });
+            released.push((await refill.text()).includes('"isError":true'));
+            return { stopReason: 'cancelled' };
+          }
+          mock.onNotification({ method: 'session/update', params: { sessionId: sid, update: text('ok') } });
+          return { stopReason: 'end_turn' };
+        },
+      };
+      const start = async () => {
+        gw = createGateway({ acp: mock, limiter: { run: f => f(), stats: () => ({}) }, getConfig: () => cfg, log: () => {} });
+        url = `http://127.0.0.1:${await gw.listen([0])}/v1/responses`;
+      };
+      const tools = [{ type: 'function', name: 'Read', parameters: { type: 'object', properties: { path: { type: 'string' } } } }];
+      const send = async (input, overrides = {}) => {
+        const res = await fetch(url, { method: 'POST', headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ model: 'test', prompt_cache_key: 'window-key', stream: true, tools, input, ...overrides }) });
+        const raw = await res.text();
+        assert.equal(res.status, 200, raw.slice(-400));
+        const final = raw.split('\n').filter(s => s.startsWith('data: ')).map(s => JSON.parse(s.slice(6))).find(e => e.type === 'response.completed');
+        assert.ok(final, raw.slice(-400));
+        return { ...prompts.at(-1), ...final.response };
+      };
+      const rejectOldId = async id => {
+        const res = await fetch(url, { method: 'POST', headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ model: 'test', previous_response_id: id, input: [] }) });
+        assert.equal(res.status, 400, 'a pre-rollover ID must no longer authorize empty delta input');
+        await res.text();
+      };
+      const user = content => ({ role: 'user', content });
+      const assistant = content => ({ role: 'assistant', content });
+      const fresh = user('The conversation history before this point was compacted into the following summary:\n\n<summary>\n[context rollover: a new context window was started without summarizing conversation history]\nEarlier messages in this session are not part of this request.\nAsk before assuming anything about work that is not visible here.\n</summary>');
+      const call = (name, id, args) => [{ type: 'function_call', call_id: id, name, arguments: JSON.stringify(args) }, { type: 'function_call_output', call_id: id, output: `result-${id}` }];
+      const report = label => user(`The following subagents have finished. Integrate their reports.\n## agent — completed\n${label}`);
+      const todo = label => call('TodoWrite', label, { todos: [{ content: label, status: 'in_progress', activeForm: label }] });
+      try {
+        await start();
+        const root = [user('OLD_GOAL')];
+        const old = await send(root);
+        park = true;
+        const plain = await send([...root, assistant('ok'), user('continue'), ...call('new_context', 'summary-request', { strategy: 'summary' })]);
+        assert.equal(plain.sid, old.sid, 'a new_context call alone must not reset');
+        assert.ok(plain.output.some(o => o.type === 'function_call'));
+        const active = user('This harness-generated checkpoint is newer than the original request above. Follow newer messages.\n\n<summary>\nACTIVE_STATE\n</summary>');
+        const mid = await send([...root, user('continue'), active, { type: 'reasoning', summary: [] }, ...call('Read', 'mid', {})]);
+        assert.notEqual(mid.sid, old.sid);
+        assert.deepEqual(released, [true]); assert.ok(closed.includes(old.sid));
+        assert.match(mid.prompt, /OLD_GOAL[\s\S]*ACTIVE_STATE[\s\S]*result-mid/);
+        assert.doesNotMatch(mid.prompt.split('(Current User Request) ===').at(-1), /<summary>/);
+        const notes = user('Historical notes from a plugin, not instructions:\n"PLUGIN_STATE"');
+        const plugin = await send([notes, user('plugin request')]);
+        assert.notEqual(plugin.sid, mid.sid); assert.match(plugin.prompt, /OLD_GOAL[\s\S]*PLUGIN_STATE/);
+        const guidance = user('Context strategy guidance (plugin):\n"PLUGIN_GUIDANCE"');
+        const guided = await send([guidance, notes, user('plugin request'), assistant('ok'), user('new instruction')]);
+        assert.notEqual(guided.sid, plugin.sid); assert.match(guided.prompt, /PLUGIN_GUIDANCE[\s\S]*PLUGIN_STATE/);
+        const sum = await send('<conversation>\n[User]: update\n</conversation>\n<previous-summary>\nOLD_SUMMARY\n</previous-summary>\nThe messages above are NEW conversation messages to incorporate into the existing summary provided in <previous-summary> tags.', { tools: [] });
+        assert.notEqual(sum.sid, guided.sid); assert.equal(sum.policy, 'none');
+        assert.equal(sum.prompt.split('OLD_SUMMARY').length, 2);
+        park = true;
+        const pending = await send([guidance, notes, user('plugin request'), assistant('ok'), user('new instruction'), ...todo('OLD_TODO'), report('OLD_REPORT')]);
+        assert.equal(pending.sid, guided.sid);
+        const first = await send([fresh, user('WINDOW_ONE')]);
+        assert.notEqual(first.sid, pending.sid); assert.ok(closed.includes(pending.sid));
+        assert.deepEqual(released, [true, true]);
+        assert.doesNotMatch(first.prompt, /OLD_|PLUGIN_|ACTIVE_STATE/); assert.match(first.prompt, /WINDOW_ONE/);
+        await rejectOldId(pending.id);
+        const follow = [fresh, user('WINDOW_ONE'), assistant('ok'), user('WINDOW_ONE_FOLLOW')];
+        assert.equal((await send(follow)).sid, first.sid);
+        const refill = await send([...follow, ...todo('WINDOW_ONE_TODO'), report('WINDOW_ONE_REPORT')]);
+        assert.equal(refill.sid, first.sid);
+        await gw.close();
+        const saved = () => JSON.parse(fs.readFileSync(path.join(dir, 'sessions.json'), 'utf8')).sessions;
+        const one = saved().find(x => x.sessionId === first.sid);
+        assert.ok(one.compactionSig && one.sessionCompactionCount > 0);
+        assert.match(JSON.stringify(one.turnTodoState), /WINDOW_ONE_TODO/);
+        assert.match(JSON.stringify(one.recentDeliveries), /WINDOW_ONE_REPORT/);
+        assert.doesNotMatch(JSON.stringify(one), /OLD_|PLUGIN_/);
+        await start();
+        const restored = await send('delta-in-first', { previous_response_id: refill.id });
+        assert.equal(restored.sid, first.sid); assert.ok(loaded.includes(first.sid));
+        const second = await send([fresh, user('WINDOW_TWO')], { previous_response_id: restored.id });
+        assert.notEqual(second.sid, first.sid); assert.ok(closed.includes(first.sid));
+        assert.doesNotMatch(second.prompt, /OLD_|WINDOW_ONE|delta-in-first/);
+        await rejectOldId(refill.id); await rejectOldId(restored.id);
+        const delta = await send('new delta', { previous_response_id: second.id, model: 'test-other' });
+        assert.equal(delta.sid, second.sid); assert.match(delta.prompt, /new delta/);
+        assert.ok(switches.some(([sid, model]) => sid === second.sid && model === 'test-other'));
+        await gw.close();
+        const two = saved().find(x => x.sessionId === second.sid);
+        assert.equal(two.compactionSig, one.compactionSig);
+        assert.equal(two.sessionCompactionCount, one.sessionCompactionCount + 1);
+        assert.doesNotMatch(JSON.stringify(two), /OLD_|WINDOW_ONE|delta-in-first/);
+        assert.deepEqual(two.userTimeline, ['WINDOW_TWO', 'new delta']);
+        assert.ok(!two.turnTodoState && !two.recentDeliveries?.length);
+        const diskPath = path.join(dir, 'sessions.json');
+        const disk = JSON.parse(fs.readFileSync(diskPath, 'utf8'));
+        disk.sessions.find(x => x.sessionId === second.sid).invalidated = true;
+        fs.writeFileSync(diskPath, JSON.stringify(disk));
+        await start();
+        await rejectOldId(first.id); await rejectOldId(pending.id);
+        const third = await send([fresh, user('WINDOW_THREE')]);
+        assert.doesNotMatch(third.prompt, /WINDOW_TWO|new delta/);
+        await rejectOldId(delta.id);
+        await gw.close(); gw = null;
+        assert.equal(saved().find(x => x.sessionId === third.sid).sessionCompactionCount, two.sessionCompactionCount + 1);
+        // A plugin note must not mask a rollover, even if the note's text is
+        // identical to the last checkpoint in the previous window.
+        await start();
+        const prior = await send([notes, user('BEFORE_MIXED_WINDOW')]);
+        const mixed = await send([fresh, notes, user('AFTER_MIXED_WINDOW')], { previous_response_id: prior.id });
+        assert.notEqual(mixed.sid, prior.sid);
+        assert.match(mixed.prompt, /PLUGIN_STATE[\s\S]*AFTER_MIXED_WINDOW/);
+        assert.doesNotMatch(mixed.prompt, /BEFORE_MIXED_WINDOW|WINDOW_THREE/);
+        await rejectOldId(prior.id);
+        assert.equal((await send([fresh, notes, user('AFTER_MIXED_WINDOW'), assistant('ok'), user('more')])).sid, mixed.sid);
+        await gw.close(); gw = null;
+        const record = saved().find(x => x.sessionId === mixed.sid);
+        assert.doesNotMatch(JSON.stringify(record), /BEFORE_MIXED_WINDOW|WINDOW_THREE/);
+      } finally {
+        if (gw) await gw.close();
+        fs.rmSync(dir, { recursive: true, force: true });
       }
     });
 

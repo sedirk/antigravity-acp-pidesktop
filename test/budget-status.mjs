@@ -3,10 +3,16 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import http from 'node:http';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import register from '../agent/budget-status-252.mjs';
 import { endpoint, receiptURL, observation, readReceipt } from '../agent/receipt.mjs';
 import meterLink from '../lib/meter-link.js';
+import meterStore from '../lib/meter-store.js';
+import { checkpointPlan } from '../agent/checkpoint-budget.mjs';
+import { createGateway } from '../lib/server.js';
+import { meterService } from '../lib/meter-service.js';
 
 const receipt = 'a'.repeat(32);
 const second = 'b'.repeat(32);
@@ -132,16 +138,114 @@ test('unmarked, non-2xx, foreign, stale model, invalid session, missing contextR
   h.emit('session_shutdown');
 });
 
+test('0.25 final validation: a retained checkpoint fits the native reserve without changing history, tool pairs or images', async t => {
+  const f = await fixture(t, (_q, r) => json(r, sample(115246, 1048576)));
+  const h = harness(f.base);
+  t.after(() => h.emit('session_shutdown'));
+  const b = { tokens: 198000, contextWindow: 223232, autoCompactAt: 200908 };
+  h.ctx.getContextUsage = () => b;
+  // Synthetic shape of the long-session failure; the host adds the wrapped
+  // checkpoint to the actual provider request AFTER its ordinary preflight.
+  const head = '## Goal\nKEEP_GOAL\n### Done\n', tail = '\n## Next Steps\nKEEP_TODO';
+  const summary = head + '中'.repeat(1714) + 'x'.repeat(122158 - 1714 - head.length - tail.length) + tail;
+  const checkpoint = { role: 'compactionSummary', timestamp: 2, summary, tokensBefore: 201915, resumeActiveTurn: true };
+  const messages = [
+    { role: 'user', timestamp: 1, content: 'retained goal' }, checkpoint,
+    { role: 'assistant', timestamp: 3, content: [{ type: 'toolCall', name: 'Read', id: 'r', arguments: {path:'f'} }] },
+    { role: 'toolResult', timestamp: 4, toolName: 'Read', toolCallId: 'r', content: [{type:'text', text:'DATA'}] },
+    { role: 'user', timestamp: 5, content: [{type:'image', data:'AQID', mimeType:'image/png'}] },
+  ];
+  const finalTokens = text => b.tokens + Math.ceil((text.length + 300) / 4) + Math.ceil((text.match(/[\u3000-\u9fff]/g)?.length || 0) * .75);
+  assert.ok(b.tokens < b.autoCompactAt && finalTokens(summary) >= b.contextWindow);
+  const before = structuredClone(messages);
+  const project = (list = messages) => h.emit('context', { messages: list });
+  assert.equal(await project(), undefined, 'unconfirmed local provider');
+  await h.response();
+  const projected = (await project()).messages;
+  assert.ok(finalTokens(projected[1].summary) < b.contextWindow);
+  assert.match(projected[1].summary, /KEEP_GOAL[\s\S]*KEEP_TODO/);
+  assert.deepEqual(messages, before);
+  assert.deepEqual(projected, before.map((m, i) => i === 1 ? {...m, summary:projected[1].summary} : m));
+  const other = { ...checkpoint, summary: summary.replace('xxxx', 'xxxy') };
+  assert.notEqual((await project([other])).messages[0].summary, projected[1].summary, 'distinct checkpoints stay distinct');
+  b.tokens = 35000;
+  assert.deepEqual((await project()).messages, projected, 'stable signature across budget samples');
+  assert.equal(await project([{ ...checkpoint, summary: 'short' }]), undefined);
+  assert.equal(await project([{ ...checkpoint, role: 'user', content: summary }]), undefined);
+  assert.equal(await project([{ ...checkpoint, summary: '[context rollover: a new context window was started without summarizing conversation history]' }]), undefined);
+  assert.equal(await project(projected), undefined);
+  b.autoCompactAt = null;
+  assert.equal(await project(), undefined);
+  b.autoCompactAt = 200908;
+  h.emit('session_before_compact');
+  assert.equal(await project(), undefined);
+  h.emit('session_compact_failed');
+  h.ctx.model = { ...h.ctx.model, baseUrl: 'https://not-the-gateway.invalid/v1' };
+  assert.equal(await project(), undefined);
+});
+
+test('multiple CJK and ASCII checkpoints share the reserve without clipping the window marker or small checkpoints', () => {
+  const b = { limit: 100000, at: 90000 };
+  const checkpoint = summary => ({ role: 'compactionSummary', timestamp: 1, summary });
+  const marker = checkpoint('[context rollover: a new context window was started without summarizing conversation history]');
+  const input = [checkpoint('<summary>\n' + '长😀'.repeat(12000) + '\n</summary>'), checkpoint('z'.repeat(20000)), marker, checkpoint('short')];
+  const { messages } = checkpointPlan(input, b)();
+  assert.match(messages[0].summary, /<summary>[\s\S]*<\/summary>$/);
+  for (const { summary } of messages) {
+    assert.ok(Buffer.byteLength(summary) <= 3 * ((b.limit - b.at) / input.length - 256));
+    assert.ok(summary.isWellFormed());
+  }
+  assert.deepEqual(messages.slice(2), input.slice(2));
+  assert.equal(checkpointPlan(messages, b), undefined);
+  assert.equal(checkpointPlan(input, { limit: 1000, at: 900 }), undefined);
+});
+
+test('cold checkpoint projection requires the active gateway origin over private IPC, not just localhost', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'acp-checkpoint-'));
+  const config = { source: join(dir, 'config.json'), bind: '127.0.0.1' };
+  const gw = createGateway({ acp: {}, limiter: {}, getConfig: () => config });
+  const link = meterService(gw, async () => null);
+  const h = harness('http://127.0.0.1:1/v1');
+  t.after(() => { h.emit('session_shutdown'); link.close(); gw.close(); rmSync(dir, { recursive: true, force: true }); });
+  assert.ok(await link.ready);
+  assert.equal(await meterLink.gatewayOrigin(), undefined, 'not yet listening');
+  const port = await gw.listen([0]);
+  const messages = [{ role: 'compactionSummary', timestamp: 1, summary: '长'.repeat(36000) }];
+  const project = () => h.emit('context', {messages});
+  assert.equal(await project(), undefined);
+  h.ctx.model = { ...h.ctx.model, baseUrl: `http://127.0.0.1:${port}/v1` };
+  const cancelled = project();
+  h.ctx.signal = AbortSignal.abort();
+  assert.equal(await cancelled, undefined);
+  h.ctx.signal = undefined;
+  const switched = project();
+  h.ctx.model = { ...h.ctx.model, id: 'different' };
+  assert.equal(await switched, undefined);
+  const guarded = await project();
+  assert.ok(guarded.messages[0].summary.length < 224000 - 201600);
+  assert.equal(link.peekSession(h.ctx.sessionManager.getSessionId()), null);
+  await h.command();
+  assert.match(h.notices.at(-1), /尚无已确认/, 'endpoint ownership does not bind a meter receipt');
+  gw.close();
+  assert.equal(await project(), undefined);
+  link.close();
+  assert.equal(await project(), undefined);
+});
+
 test('compaction retains labelled pre-sample, shows native autoCompactAt and never vetoes compaction', async (t) => {
   const f = await fixture(t, (_q, r) => json(r, sample(12)));
   const h = harness(f.base);
   t.after(() => h.emit('session_shutdown'));
-  h.response();
+  await h.response();
   await h.command();
   assert.match(h.notices.at(-1), /：12/);
   h.ctx.getContextUsage = () => ({ tokens: 201904, contextWindow: 224000, autoCompactAt: 201600 });
   assert.equal(h.emit('session_before_compact', { reason: 'threshold' }), undefined);
-  h.response(second);
+  const original = h.ctx.model;
+  h.ctx.model = { ...original, id: 'summary-only' };
+  await h.response(second);
+  h.ctx.model = original;
+  assert.equal(f.requests.length, 2, 'the inline summary cannot establish an ACP step');
   assert.equal(h.emit('session_compact'), undefined);
   h.ctx.getContextUsage = () => ({ tokens: 38655, contextWindow: 224000, autoCompactAt: 201600 });
   await h.command();
@@ -365,6 +469,100 @@ test('v2.5.2: post-compaction resamples budget instead of dropping, failed compa
   assert.equal(received.some((m) => m.sessionId === 'meter-252-compact' && m.phase === 'drop'), false);
 });
 
+// Exercise the actual extension -> IPC -> store path with a shared logical clock.
+async function meteredHarness(t, id) {
+  const clock = { now: Date.now() };
+  t.mock.method(Date, 'now', () => clock.now);
+  const receipts = new Map();
+  const issue = (key, used) => receipts.set(key, {
+    seq: receipts.size + 1, createdAt: clock.now, expiresAt: clock.now + 600000, used,
+  });
+  const store = meterStore.createStore((key) => {
+    const o = receipts.get(key);
+    return o?.expiresAt > clock.now ? o : null;
+  }, Date.now, () => receipts.size);
+  const frames = [];
+  const listener = meterLink.listen((m) => {
+    if (m.sessionId === id) frames.push({ ...m, accepted: store.accept(m) });
+  });
+  assert.ok(await listener.ready);
+  t.after(() => listener.close());
+  const f = await fixture(t, (q, r) => {
+    const o = receipts.get(q.url.split('/').at(-1));
+    r.setHeader('x-antigravity-acp-receipt-issued-at', String(o.createdAt));
+    json(r, sample(o.used));
+  });
+  const h = harness(f.base, id);
+  t.after(() => h.emit('session_shutdown'));
+  h.emit('agent_start');
+  issue(receipt, 41500);
+  return { h, clock, store, issue, frames, requests: f.requests, read: () => store.read(id) };
+}
+
+test('0.25: a model switch inside a durable turn fences old headers, not the next request', async (t) => {
+  const id = 'mid-turn';
+  const { h, clock, store, issue, frames, read } = await meteredHarness(t, id);
+  const startedAt = clock.now;
+  await h.response(receipt, { contextRequestId: 1 });
+  assert.equal(read().upstream.used, 41500);
+  h.emit('before_provider_request', { contextRequestId: 2 });
+  const late = h.headers(receipt, { contextRequestId: 2 });
+  clock.now += 10;
+  store.modelChanged({ sessionId: id, modelKey: 'custom-local/new-model' });
+  assert.equal(read(), null);
+  assert.equal(store.fencedAfter(id, startedAt), true);
+  h.ctx.model = { ...h.ctx.model, id: 'new-model' };
+  h.emit('session_info_changed');
+  clock.now += 10;
+  const requestAt = clock.now;
+  // No new agent_start, even though the applied model has changed.
+  h.emit('before_provider_request', { contextRequestId: 3 });
+  clock.now += 10;
+  issue(second, 222);
+  await h.emit('after_provider_response', late);
+  await h.emit('after_provider_response', h.headers(second, { contextRequestId: 3 }));
+  const samples = frames.filter((m) => m.phase === 'sample');
+  assert.deepEqual(samples.map((m) => [m.turnAt, m.accepted]), [[startedAt, true], [requestAt, true]]);
+  assert.equal(store.accept({ ...samples[0], revision: 99, sampledAt: clock.now }), false);
+  assert.equal(store.fencedAfter(id, startedAt), false);
+  assert.equal(read().modelId, 'new-model');
+  assert.equal(read().upstream.used, 222);
+  await h.command();
+  assert.match(h.notices.at(-1), /：222/);
+});
+
+test('0.25: expired receipt gives labelled history, failure restores it, success clears it even with immediate agent_settled', async (t) => {
+  const { h, clock, frames, requests, read } = await meteredHarness(t, 'old-compact');
+  let tokens = 9000;
+  h.ctx.getContextUsage = () => ({ tokens, contextWindow: 10000, autoCompactAt: 8765 });
+  await h.response();
+  clock.now += 600001;
+  await h.command();
+  assert.match(h.notices.at(-1), /上次采样.*已过期.*41,500/);
+  const old = read();
+  assert.equal(old.upstreamStale, true);
+  h.emit('session_before_compact');
+  h.emit('session_compact_failed');
+  await h.emit('agent_settled');
+  assert.deepEqual(read(), old);
+  await h.command();
+  assert.match(h.notices.at(-1), /已过期.*41,500/);
+  h.emit('session_before_compact');
+  tokens = 200;
+  h.emit('session_compact');
+  await h.emit('agent_settled');
+  assert.equal(frames.filter((m) => m.afterCompact && m.accepted).length, 2);
+  assert.equal(read().budget.tokens, 200);
+  assert.equal(read().budgetStale, false);
+  assert.equal(read().upstream, undefined);
+  assert.deepEqual(read().compaction, { before: 9000, after: 200, sampledAt: clock.now, source: 'session_compact' });
+  await h.command();
+  assert.match(h.notices.at(-1), /自动压缩线：8,765/);
+  assert.match(h.notices.at(-1), /压缩前采样：9,000.*→ 200/);
+  assert.doesNotMatch(h.notices.at(-1), /41,500/);
+  assert.equal(requests.length, 1, 'do not poll or resurrect an expired credential');
+});
+
 test('actual plugin grant/index/runner and slash command (no model traffic)', { skip: !process.env.PI_TRUSTED_RUNTIME }, async () => {
   const rt = process.env.PI_TRUSTED_RUNTIME;
   const file = (...p) => pathToFileURL(join(rt, ...p)).href;
@@ -392,7 +590,7 @@ test('actual plugin grant/index/runner and slash command (no model traffic)', { 
   let runner;
   try {
     const m = await runtime.loadFromPath(root, ['ui.panel', 'ui.view', 'background.service']);
-    assert.equal(m.version, '2.5.3');
+    assert.equal(m.version, JSON.parse(readFileSync(join(root, 'manifest.json'), 'utf8')).version);
     assert.equal(runtime.rendererDescriptor(id), undefined);
     assert.deepEqual(runtime.getAgentExtensions(), []);
     await runtime.loadFromPath(root, m.permissions);

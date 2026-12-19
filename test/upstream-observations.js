@@ -10,6 +10,7 @@ const { createGateway } = require(process.env.PI_TEST_ACP_ROOT ? path.join(proce
 const {
   createObservationStore, isLoopbackAddress, isValidReceipt, nonNegativeSafeInteger, positiveSafeInteger,
 } = require('../lib/observations.js');
+const { createStore: createMeterStore } = require('../lib/meter-store');
 
 const RECEIPT = /^[0-9a-f]{32}$/;
 const delay = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
@@ -208,6 +209,46 @@ test('receipts are unique per HTTP request and pending until the response ends',
     assert.notEqual(receipt2, receipt, 'one receipt per HTTP model request');
     assert.deepEqual((await readContext(h.port, receipt2)).body, { version: 1, state: 'unavailable' });
   } finally { release(); await h.cleanup(); }
+});
+
+test('a late live usage_update cannot refresh an expired meter receipt or obstruct PI compaction', { timeout: 20000 }, async (t) => {
+  let now = Date.now();
+  t.mock.method(Date, 'now', () => now);
+  const hold = gate();
+  const h = await harness(async ({ emit }) => {
+    say(emit, 'start');
+    watermark(emit, 41000, 256000);
+    await hold.promise;
+    watermark(emit, 99000, 256000);
+    return { stopReason: 'end_turn' };
+  });
+  const meter = createMeterStore(h.gw.meterReceipt, Date.now, h.gw.meterSeq);
+  const unsubscribe = h.gw.onMeterObservation(meter.syncReceipt);
+  try {
+    const res = await post(h.port, 'chat', reqBody('chat', [{ role: 'user', content: 'one' }], { stream: true }));
+    const receipt = receiptOf(res);
+    const initial = h.gw.meterReceipt(receipt);
+    assert.equal(initial.used, 41000);
+    assert.equal(initial.expiresAt, now + 600000);
+    const submit = (revision, extra) => meter.accept({
+      version: 1, sessionId: 'pi-s', providerId: 'local', modelId: 'm', receipt,
+      turnAt: initial.createdAt, sampledAt: now, revision, phase: 'sample', ...extra,
+    });
+    assert.ok(submit(1, { budget: { tokens: 9000, limit: 10000 } }));
+    now += 600001;
+    hold.release();
+    await res.text();
+    assert.equal(h.gw.meterReceipt(receipt), null);
+    assert.equal((await readContext(h.port, receipt)).status, 404);
+    assert.equal(meter.read('pi-s').upstream.used, 41000);
+    assert.equal(meter.read('pi-s').upstreamStale, true);
+    assert.equal(submit(2, { budget: { tokens: 9999, limit: 10000 } }), false);
+    assert.ok(submit(3, { phase: 'compacting' }));
+    assert.ok(submit(4, { afterCompact: true, clearUpstream: true, budget: { tokens: 200, limit: 10000 } }));
+    assert.equal(meter.read('pi-s').budget.tokens, 200);
+    assert.equal(meter.read('pi-s').upstream, undefined);
+    assert.equal(h.gw.meterReceipt(receipt), null, 'PI-only update must not reissue the receipt');
+  } finally { hold.release(); unsubscribe(); await h.cleanup(); }
 });
 
 test('no upstream sample means unavailable, never a fabricated zero', { timeout: 20000 }, async () => {

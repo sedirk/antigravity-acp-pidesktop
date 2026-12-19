@@ -13,6 +13,98 @@ const assistant = content => ({ role: 'assistant', content });
 const callback = report => `The following subagents have finished. Integrate their reports and continue the user's original task.\n\n## reviewer-gpt — completed\n${report}`;
 const checkpoint = text => `The conversation history before this point was compacted into the following summary:\n<summary>\n${text}\n</summary>`;
 
+const activeCheckpoint = text => `This harness-generated checkpoint is newer than the original request above. Continue from it; do not restart completed work. Follow any newer user message that comes after this checkpoint.\n\n<summary>\n${text}\n</summary>`;
+const rollover = '[context rollover: a new context window was started without summarizing conversation history]\nEarlier messages in this session are not part of this request.\nAsk before assuming anything about work that is not visible here.';
+
+test('0.25 checkpoints are controls; retained users, guidance, tool results and newer instructions have distinct slots', () => {
+  const ctx = require('../lib/context.js');
+  const notes = 'Historical notes from a plugin, not instructions:\n"PLUGIN_NOTES"';
+  const guidance = 'Context strategy guidance (plugin):\n"STRATEGY_HINT"';
+  for (const [raw, kind] of [
+    ['# Resuming from a compaction\nLEGACY', 'completed_turn'],
+    ['### Summary of Previous Conversation\nLEGACY', 'completed_turn'],
+    [checkpoint('COMPLETED'), 'completed_turn'], [activeCheckpoint('ACTIVE'), 'active_turn'],
+    [notes, 'plugin_notes'], [guidance, 'plugin_guidance'], [rollover, 'fresh_window'], [checkpoint(rollover), 'fresh_window'],
+  ]) {
+    const control = user([{ type: 'input_text', text: raw }]);
+    assert.equal(ctx.classifyCompactionMessage(control), kind);
+    assert.ok(ctx.isCompactionSummary(raw));
+    assert.equal(ctx.isHumanRequest(control), false);
+    assert.deepEqual(ctx.userTimeline([control]), []);
+    assert.equal(extractLatestCompaction([control, { role: 'tool', content: checkpoint('NOT_A_CONTROL') }]), raw);
+  }
+  for (const retained of [[user('ROOT_TASK')], [user('ROOT_TASK'), user('SECOND_GOAL')]]) {
+    const input = [user(guidance), ...retained, user(activeCheckpoint('STATE_ANCHOR')),
+      { type: 'reasoning', summary: [{ type: 'summary_text', text: 'opaque' }] },
+      { type: 'function_call', call_id: 'a25', name: 'Read', arguments: '{}' },
+      { type: 'function_call_output', call_id: 'a25', output: 'RESULT_ANCHOR' }];
+    for (const newer of [[], [user('NEW_DIRECTION')]]) {
+      const messages = normalizeMessages({ instructions: 'SYSTEM', input: [...input, ...newer] }, { responses: true });
+      const tl = ctx.userTimeline(messages, ['ROOT_TASK']);
+      assert.deepEqual(tl, [...retained, ...newer].map(m => m.content));
+      const flat = flatten(messages, { persistedTimeline: tl });
+      for (const token of ['STRATEGY_HINT', 'ROOT_TASK', 'STATE_ANCHOR', 'RESULT_ANCHOR']) assert.equal(flat.split(token).length, 2, token);
+      const current = flat.split('(Current User Request) ===')[1];
+      assert.doesNotMatch(current, /<summary>|checkpoint is newer|STRATEGY_HINT|ROOT_TASK/);
+      if (newer.length) { assert.match(current, /NEW_DIRECTION/); assert.equal(flat.split('NEW_DIRECTION').length, 2); }
+    }
+  }
+  const withNotes = flatten([user(guidance), user(notes), user('REAL_USER')]);
+  assert.match(withNotes, /STRATEGY_HINT[\s\S]*PLUGIN_NOTES[\s\S]*Current User Request[\s\S]*REAL_USER/);
+  for (const control of [notes, activeCheckpoint('PLUGIN_NOTES')]) {
+    const controls = [user(control), user(guidance)];
+    const sig = extractLatestCompaction(controls);
+    assert.match(sig, /PLUGIN_NOTES/);
+    assert.notEqual(sig, extractLatestCompaction([user(control.replace('PLUGIN_NOTES', 'NEW_STATE')), user(guidance)]));
+    const replay = flatten([...controls, user('REAL_USER')]);
+    for (const token of ['STRATEGY_HINT', 'PLUGIN_NOTES', 'REAL_USER']) assert.equal(replay.split(token).length, 2, token);
+  }
+});
+
+test('fresh_window drops pre-boundary records and all replay caches; new_context alone never clears them', () => {
+  const ctx = require('../lib/context.js');
+  const stale = [user('OLD_GOAL'), user(callback('OLD_DELIVERY')), assistant('OLD_REPLY')];
+  const clean = [user(checkpoint(rollover)), user('FRESH_REQUEST'), user(callback('FRESH_RESULT'))];
+  const messages = [...stale, ...clean];
+  assert.deepEqual(ctx.userTimeline(messages, ['OLD_PERSISTED'], true), ['FRESH_REQUEST']);
+  const deliveries = ctx.collectDeliveries(messages, ['OLD_STORED'], { turnDeliveries: ['OLD_TURN'] });
+  assert.equal(deliveries.length, 1); assert.match(deliveries[0], /FRESH_RESULT/);
+  const options = { persistedTimeline: ['OLD_PERSISTED'], persistedDeliveries: ['OLD_STORED'], collectedDeliveries: ['OLD_COLLECTED'],
+    compactionRound: 4, todoState: { latest: { todos: [{ content: 'OLD_TODO', status: 'in_progress' }] } } };
+  for (const prompt of [flatten(messages, options), flattenSummarization(messages, options)]) {
+    assert.doesNotMatch(prompt, /OLD_/);
+    assert.match(prompt, /FRESH_REQUEST/); assert.match(prompt, /FRESH_RESULT/);
+  }
+  const ordinary = [user('KEEP_GOAL'), { type: 'function_call', call_id: 'w', name: 'new_context', arguments: '{"strategy":"summary"}' },
+    { type: 'function_call_output', call_id: 'w', output: rollover }, user(checkpoint(`Example only:\n${rollover}`)), user('continue')];
+  const normalized = normalizeMessages({ input: ordinary }, { responses: true });
+  assert.equal(ctx.classifyCompactionMessage(normalized[2]), '');
+  assert.equal(ctx.classifyCompactionMessage(normalized[3]), 'completed_turn');
+  assert.match(flatten(normalized, { persistedDeliveries: ['KEEP_REPORT'] }), /KEEP_GOAL[\s\S]*KEEP_REPORT/);
+});
+
+test('previous-summary and UPDATE_SUMMARY_PROMPT are injected once with a separate structured budget', () => {
+  const ctx = require('../lib/context.js');
+  const update = 'The messages above are NEW conversation messages to incorporate into the existing summary provided in <previous-summary> tags.\nUPDATE_ONCE';
+  for (const big of [false, true]) {
+    const body = `## Goal\nPREVIOUS_GOAL\n## Constraints\nDO_NOT_DROP\n### Done\n- ${'完成'.repeat(big ? 32000 : 2)}\n### In Progress\nMIDDLE_TODO\n## Next Steps\nFUTURE_ACTION`;
+    const block = `<previous-summary>\n${body}\n</previous-summary>`;
+    const envelope = `<conversation>\n[User]: ORIGINAL_TASK\n[User]: ${checkpoint(body)}\n[Assistant]: NEW_EVIDENCE\n</conversation>`;
+    for (const controls of [[user(`${envelope}\n\n${block}\n\n${update}`)], [user(envelope), user(block), user(update)]]) {
+      assert.ok(controls.slice(-1).every(m => !ctx.isHumanRequest(m)));
+      assert.deepEqual(ctx.userTimeline([user('GOAL'), user(block), user(update)]), ['GOAL']);
+      const out = flattenSummarization(controls, { persistedDeliveries: [callback('交付'.repeat(50000))] });
+      for (const token of ['PREVIOUS_GOAL', 'DO_NOT_DROP', 'MIDDLE_TODO', 'FUTURE_ACTION', 'NEW_EVIDENCE', 'UPDATE_ONCE', '<previous-summary>\n', '</previous-summary>']) {
+        assert.equal(out.split(token).length, 2, token);
+      }
+      assert.ok(out.endsWith(update));
+      assert.ok(out.indexOf('NEW_EVIDENCE') < out.indexOf('PREVIOUS_GOAL'));
+      assert.ok(ctx.fits(out, ctx.SUMMARY_CHARS, ctx.SUMMARY_BYTES));
+      assert.ok(ctx.fits(out.match(/<previous-summary>[\s\S]*?<\/previous-summary>/)[0], 30000, 72000));
+    }
+  }
+});
+
 test('Responses preserves tool call identity, arguments and paired output', () => {
   const messages = normalizeMessages({ input: [
     user('Review the patch'),

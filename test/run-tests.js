@@ -645,6 +645,9 @@ async function main() {
     assert.strictEqual(store.size(), 0);
   });
 
+  await suite('auth: CLI 登录、状态复核、退出、配额和代理环境', () => require('./auth-cli')(root));
+  await suite('auth: 配置面板登录、退出及配额交互', () => require('./auth-panel')(root));
+
   await suite('runtime: 直连启动后发现代理只给一次重建信号（单向）', async () => {
     const { AcpRuntime } = require(path.join(root, 'lib/core.js'));
     let proxy = '';
@@ -666,6 +669,7 @@ async function main() {
     proxy = 'http://127.0.0.1:9999';
     const env = rt.childEnv();
     assert.strictEqual(env.HTTPS_PROXY, proxy);
+    assert.strictEqual(env.NO_COLOR, '1');
     assert.strictEqual(rt.spawnProxy, proxy, 'spawnProxy 要跟上真正传出去的值');
     proxy = '';
     const env2 = rt.childEnv();
@@ -3145,7 +3149,7 @@ async function main() {
   });
 
   await suite('0.24.0 适配：manifest、display_name、Bash 10s 契约与 contextCards（单环无闪烁）', async () => {
-    assert.strictEqual(manifest.version, '2.6.0');
+    assert.strictEqual(manifest.version, '2.6.2');
     assert.strictEqual(manifest.engines && manifest.engines.piDesktop, '>=0.24.0');
     assert.ok(manifest.permissions.includes('ui.contextCards'));
     assert.ok(!manifest.permissions.includes('renderer.extension'), 'v2.5.2 不再挂载输入框第二圆环，不应申请 renderer.extension 权限');

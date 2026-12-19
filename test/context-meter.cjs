@@ -135,3 +135,176 @@ test('v2.5.2: thinking-level modelChanged preserves snapshot, syncReceipt surviv
     fs.rmSync(d,{recursive:true,force:true});
   }
 });
+
+test('request-boundary model switch keeps independent provider, model, time and sequence fences', () => {
+  let now = t0;
+  const db = new Map(src);
+  const s = createStore(key => db.get(key), () => now, () => 2);
+  a.ok(s.accept(msg(A, 1, { turnAt: t0 })));
+  now += 20;
+  const fence = now;
+  s.modelChanged({ sessionId: 'pi-one', modelKey: 'next/test-model' });
+  now += 20;
+  const fresh = { seq: 3, createdAt: now, expiresAt: now + 600000, used: 222 };
+  const send = extra => s.accept(msg(B, 1, { providerId: 'next', turnAt: now, sampledAt: now, ...extra }));
+  for (const stale of [{ seq: 2 }, { createdAt: fence }]) {
+    db.set(B, { ...fresh, ...stale });
+    a.equal(send({}), false);
+  }
+  db.set(B, fresh);
+  for (const stale of [{ turnAt: fence }, { providerId: 'local-abcd' }, { modelId: 'old' }]) {
+    a.equal(send(stale), false);
+  }
+  a.equal(s.read('pi-one'), null);
+  a.ok(send({}));
+  a.equal(s.fencedAfter('pi-one', t0), false, 'admitted request can belong to the original turn');
+  s.syncReceipt(A, 777, 1000);
+  a.equal(s.accept(msg(A, 9, { afterCompact: true, clearUpstream: true })), false);
+  a.equal(s.read('pi-one').upstream.used, 222);
+  // The old provider can issue a late retry whose own credential is still
+  // live when the modelChanged event is already more than ten minutes old.
+  const late = '3'.repeat(32);
+  db.set(late, { ...fresh, seq: 4, used: 333 });
+  now = fence + 600001;
+  a.equal(s.accept(msg(late, 1, { sampledAt: now, turnAt: fresh.createdAt })), false);
+  a.equal(s.read('pi-one').upstream.used, 222);
+});
+
+test('expired receipt permits only ordered compact transitions on the same admitted row', () => {
+  let now = t0;
+  const db = new Map(src);
+  const s = createStore(key => db.get(key), () => now);
+  const send = (rev, extra) => s.accept(msg(A, rev, { sampledAt: now, turnAt: t0, ...extra }));
+  const success = { afterCompact: true, clearUpstream: true, budget: { tokens: 200, limit: 10000, autoCompactAt: 8132 } };
+  a.ok(send(1, { budget: { tokens: 9000, limit: 10000 } }));
+  now += 600001;
+  // No intervening read/prune. A late gateway callback must not write a new watermark.
+  db.set(A, { ...db.get(A), used: 555 });
+  s.syncReceipt(A, 666);
+  const stale = s.read('pi-one');
+  a.equal(stale.upstream.used, 111);
+  a.ok(stale.upstreamStale && stale.budgetStale);
+  a.equal(send(2, {}), false);
+  for (const mismatch of [{ sessionId: 'pi-two' }, { providerId: 'bad' }, { modelId: 'bad' }, { receipt: B }, { turnAt: now }]) {
+    a.equal(send(2, { ...success, ...mismatch }), false);
+  }
+  a.ok(send(2, { phase: 'compacting' }));
+  a.equal(s.read('pi-one'), null);
+  db.clear(); // real gateway lookup returns null after expiry
+  a.equal(send(2, success), false);
+  a.ok(send(3, { afterCompact: true }));
+  a.deepEqual(s.read('pi-one'), stale, 'failure does not make the saved sample young again');
+  a.ok(send(4, { phase: 'compacting' }));
+  a.ok(send(5, success));
+  const after = s.read('pi-one');
+  a.equal(after.upstream, undefined);
+  a.deepEqual(after.budget, success.budget);
+  a.equal(after.budgetStale, false);
+  a.deepEqual(after.compaction, { before: 9000, after: 200, sampledAt: now, source: 'session_compact' });
+  a.equal(send(6, {}), false);
+  s.syncReceipt(A, 888);
+  a.deepEqual(s.read('pi-one'), after);
+  s.modelChanged({ sessionId: 'pi-one', modelKey: 'next/other' });
+  a.equal(send(7, success), false);
+  a.equal(s.read('pi-one'), null);
+});
+
+test('a later pending request does not renew the previous upstream expiry', () => {
+  let now = t0;
+  const db = new Map(src);
+  const s = createStore(key => db.get(key), () => now);
+  a.ok(s.accept(msg()));
+  now += 590000;
+  db.set(B, { ...db.get(B), createdAt: now, expiresAt: now + 600000 });
+  a.ok(s.accept(msg(B, 1, { sampledAt: now })));
+  a.equal(s.read('pi-one').upstreamStale, false);
+  now += 10001;
+  const row = s.read('pi-one');
+  a.equal(row.upstreamStale, true);
+  a.equal(row.upstreamSampledAt, t0);
+  a.equal(row.budgetStale, false);
+});
+
+test('refreshContextCard follows committed changes, uses the PI session, and safely skips missing or rejected host APIs', async (t) => {
+  const { createCardHints } = require('../main')._internals;
+  const s = createStore(key => src.get(key), () => t0);
+  const calls = [], card = 'antigravity-acp-status';
+  let active = 'visible', reads = 0;
+  const host = { ui: {}, session: { getActive() { reads++; return { sessionId: active }; } } };
+  const hints = createCardHints(host);
+  t.after(() => hints.dispose());
+  a.ok(s.accept(msg(B, 1)));
+  await hints.gatewayChanged();
+  a.equal(reads, 0, '0.24 has no refresh API');
+  host.ui.refreshContextCard = (...args) => calls.push(args);
+  a.ok(s.accept(msg(B, 2)));
+  s.syncReceipt(B, 42);
+  s.syncReceipt(B, 42); // duplicate observation
+  a.equal(s.accept(msg(B, 2)), false);
+  a.ok(s.accept(msg(B, 3, { phase: 'compacting' })));
+  a.ok(s.accept(msg(B, 4, { afterCompact: true })));
+  a.ok(s.accept(msg(B, 5, { phase: 'compacting' })));
+  a.ok(s.accept(msg(B, 6, { afterCompact: true, clearUpstream: true })));
+  s.modelChanged({ sessionId: 'pi-one', modelKey: 'other/model' });
+  a.ok(s.accept(msg(A, 1, { sessionId: 'pi-two' })));
+  await poll(() => calls.length >= 2);
+  a.deepEqual(calls, [[card, 'pi-one'], [card, 'pi-two']], 'one refresh per session per burst');
+  s.modelChanged({ sessionId: 'pi-two', modelKey: 'another/model' });
+  await poll(() => calls.length === 3);
+  a.deepEqual(calls.at(-1), [card, 'pi-two'], 'later changes still refresh');
+  await hints.gatewayChanged();
+  a.deepEqual(calls.at(-1), [card, 'visible']);
+  for (active of ['', '   ', 'bad\nid', 42, null]) await hints.gatewayChanged();
+  a.equal(calls.length, 4);
+  active = 'visible';
+  host.ui.refreshContextCard = () => { throw Error('scope mismatch'); };
+  await hints.gatewayChanged();
+  host.ui.refreshContextCard = async () => { throw Error('not selected'); };
+  s.modelChanged({ sessionId: 'pi-one', modelKey: 'another/model' });
+  await hints.gatewayChanged();
+  hints.dispose();
+  host.ui.refreshContextCard = (...args) => calls.push(args);
+  s.modelChanged({ sessionId: 'pi-one', modelKey: null });
+  await wait(250);
+  a.equal(calls.length, 4, 'dispose cancels pending hints');
+});
+
+test('card distinguishes an expired ACP reading from a freshly compacted PI budget in both locales', (t) => {
+  const main = require('../main'), internals = main._internals;
+  const prev = internals.config, home = process.env.GEMINI_HOME;
+  process.env.GEMINI_HOME = p.join(os.tmpdir(), 'pi-meter-no-auth');
+  internals.setConfig({ bin: '' });
+  t.after(() => {
+    internals.setContextMeter(null);
+    internals.setConfig(prev);
+    if (home === undefined) delete process.env.GEMINI_HOME; else process.env.GEMINI_HOME = home;
+  });
+  let now = t0;
+  t.mock.method(Date, 'now', () => now);
+  const s = createStore(key => src.get(key), Date.now);
+  internals.setContextMeter({ peekSession: s.read });
+  const rows = locale => main.onContextCardItems({ id: 'antigravity-acp-status', sessionId: 'pi-one', locale });
+  const modelId = '界'.repeat(256);
+  a.ok(s.accept(msg(A, 1, { modelId, budget: { tokens: 9000, limit: 10000, autoCompactAt: 8123 } })));
+  now += 600001;
+  for (const locale of ['zh-CN', 'en']) {
+    for (const id of ['acp-upstream', 'pi-budget']) {
+      const row = rows(locale).find(r => r.id === id);
+      a.match(row.title, locale === 'en' ? /Expired/ : /已过期/);
+      a.equal(row.status, 'idle');
+      a.match(row.detail, locale === 'en' ? /Last sample/ : /上次采样/);
+    }
+  }
+  // The publisher can coalesce the intermediate 'compacting' revision.
+  a.ok(s.accept(msg(A, 3, { modelId, sampledAt: now, afterCompact: true, clearUpstream: true,
+    budget: { tokens: 200, limit: 10000, autoCompactAt: 8123 } })));
+  const compacted = rows('zh-CN');
+  a.ok(!compacted.some(r => r.id === 'acp-upstream'));
+  const budget = compacted.find(r => r.id === 'pi-budget');
+  a.doesNotMatch(budget.title, /已过期/);
+  a.match(budget.detail, /自动压缩线 8,123.*9,000 → 200/);
+  for (const r of [...compacted, ...rows('en')]) {
+    a.ok(Buffer.byteLength(r.title) <= 256 && Buffer.byteLength(r.detail || '') <= 1024);
+    a.ok(Object.keys(r).every(k => ['id', 'title', 'detail', 'status', 'onSelect'].includes(k)));
+  }
+});
