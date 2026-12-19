@@ -18,6 +18,8 @@
 
 ---
 
+**2.6.3（压缩后原生圆环保活）：** 解除压缩跨代携带（`hasInjectedCarryover`）对终态标准 `usage` 的阻断，使压缩续聊后的单腿纯文本（`measured`）与多工具链终态（`watermark_terminal`）都能持续刷新 PI-Desktop 底部原生上下文圆环，不再出现压缩后圆环冻结或消失；继续保持压缩总结旁路、取消、多拍折叠水位、流式中间帧与工具挂起腿的 `unavailable` 隔离。已有 `agy.exe 1.5.32` 的用户直接更新插件即可，无需重新下载运行时或重新登录。
+
 **2.6.2（登录修复）：** 修复 `proxyLib.applyToEnv is not a function` 导致的认证检测、登录、退出和配额查询失败。已有 `agy.exe 1.5.32` 的用户只需更新插件，无需重新下载运行时或清理凭据。
 
 **2.6.1（适配 PI-Desktop 0.25，仍兼容 `>=0.24.0`）：** 识别轮中、Codex 和插件检查点，隔离无摘要新窗口，连续压缩时去重旧摘要。修复轮中切模后的计量、过期快照和非桥接 Responses 推理分段；支持时主动刷新会话卡片。超长检查点仅在本次网关请求中摘录，不改写历史。详见[预算保护与长会话恢复](docs/CONTEXT-METER.md)。
@@ -107,7 +109,7 @@ flowchart TD
 
 ### 1. 安装插件
 
-1. 前往 [Releases 发布页面](https://github.com/sedirk/antigravity-acp-pidesktop/releases) 下载最新版本的 `.piplug` 安装包（如 `local.antigravity-acp-2.6.2.piplug`）。
+1. 前往 [Releases 发布页面](https://github.com/sedirk/antigravity-acp-pidesktop/releases) 下载最新版本的 `.piplug` 安装包（如 `local.antigravity-acp-2.6.3.piplug`）。
 2. 在 **PI-Desktop** 中打开 **设置** → **插件**。
 3. 点击右上角 **从本地安装**，选择刚下载的 `.piplug` 文件。
 4. 安装完成后，插件后台将自动初始化并在默认端口 `41910` 启动网关服务。
@@ -145,7 +147,7 @@ flowchart TD
 
 > [!NOTE]
 > **PI-Desktop `0.24.0+` 原生适配说明**：
-> - `v2.6.2` 要求 **PI-Desktop `>=0.24.0`**，不需要宿主补丁。沿用 `contextRequestId` 请求配对与 `getContextUsage().autoCompactAt` 自动压缩线（`#2451`）；`refreshContextCard` 仅在宿主提供时使用。
+> - `v2.6.3` 要求 **PI-Desktop `>=0.24.0`**，不需要宿主补丁。沿用 `contextRequestId` 请求配对与 `getContextUsage().autoCompactAt` 自动压缩线（`#2451`）；`refreshContextCard` 仅在宿主提供时使用。
 > - 输入框右下角仅保留 PI-Desktop 原生单圆环；启用 `ui.contextCards` 与 `agent.extension` 权限后，对话右上角的**原生会话上下文卡片**会自动按当前会话展示网关状态、PI 输入预算估算 / 自动压缩线与 ACP 上游实测水位，也可随时运行 `/acp-context` 查看。
 > - 扩展内保留的 `before_provider_request` 只读监听会自动向 `0.24.0` 前台缓存预热（`#2545`）标记不透明前缀钩子，防止有状态 ACP 会话在空闲时被误重放额外轮次。
 

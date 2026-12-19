@@ -1107,7 +1107,8 @@ test('v2.4.1 compactionModel/compactionEffort config validation, routing, fallba
         assert.ok(uniqueClosed.has(`s241-${createdBefore + 1}`) && uniqueClosed.has(`s241-${createdBefore + 2}`), `both failed and salvaged ephemeral sessions must be closed for mode=${mode}`);
       }
 
-      // 2d. Post-compaction carryover calibration isolation (Turn 1 normal = measured; post-compaction Turn 2 fresh & Turn 3 resumed = unavailable)
+      // 2d. Post-compaction carryover terminal usage stays live so host native context ring never freezes/disappears
+      // (single-leg unsplit keeps exact measured input/output to avoid inflating trailingRatio; summarize side-channel stays unavailable)
       const t1 = await postResp({
         model: 'gemini-4-neon',
         stream: false,
@@ -1123,8 +1124,10 @@ test('v2.4.1 compactionModel/compactionEffort config validation, routing, fallba
         prompt_cache_key: 'cal-iso',
         input: [user(checkpoint('COMPACTED_CHECKPOINT_V1')), user('post-compact turn 1')],
       });
-      assert.equal(t2PostCompact.usage.usage_status, 'unavailable', 'post-compaction turn with injected carryover must not skew host calibration');
-      assert.equal(t2PostCompact.usage.input_tokens, undefined);
+      assert.equal(t2PostCompact.usage.usage_status, 'measured', 'post-compaction unsplit terminal turn refreshes native ring via exact measured usage');
+      assert.equal(t2PostCompact.usage.input_tokens, 42000);
+      assert.equal(t2PostCompact.usage.output_tokens, 50);
+      assert.equal(t2PostCompact.usage.total_tokens, 42050);
       assert.equal(t2PostCompact.usage.acp_context.used, 42050, 'live ACP context observation remains intact');
 
       const t3PostCompactResumed = await postResp({
@@ -1138,8 +1141,10 @@ test('v2.4.1 compactionModel/compactionEffort config validation, routing, fallba
           user('post-compact turn 2 resumed'),
         ],
       });
-      assert.equal(t3PostCompactResumed.usage.usage_status, 'unavailable', 'subsequent resumed turns on carryover-injected session must also isolate calibration');
-      assert.equal(t3PostCompactResumed.usage.input_tokens, undefined);
+      assert.equal(t3PostCompactResumed.usage.usage_status, 'measured', 'subsequent resumed unsplit turns on carryover-injected session keep exact measured usage');
+      assert.equal(t3PostCompactResumed.usage.input_tokens, 42000);
+      assert.equal(t3PostCompactResumed.usage.output_tokens, 50);
+      assert.equal(t3PostCompactResumed.usage.total_tokens, 42050);
       assert.equal(t3PostCompactResumed.usage.acp_context.used, 42050);
     } finally {
       await gw.close();

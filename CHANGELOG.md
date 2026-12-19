@@ -1,5 +1,12 @@
 # 变更记录
 
+## 2.6.3
+
+- **修复压缩后 PI-Desktop 原生上下文圆环冻结或消失（`lib/server.js`）**：
+  - 解除 `hasInjectedCarryover` 对终态标准 `usage` 上报的阻断，使压缩并跨代携带后的对话在多工具链终态（`watermark_terminal`）与单腿纯文本终态（`measured`）都能持续向宿主刷新真实上下文水位，避免 PI-Desktop 0.25.0 底部原生圆环在压缩续聊后停滞或消失；
+  - 单腿纯文本压缩续聊走精确 `measured`（不强迫用含输出的 `watermark_terminal`），避免拉高宿主校准器 `trailingRatio`；
+  - 继续严格保持压缩总结旁路（`isSummarize`）、取消腿（`task.cancelled`）、1.5.0 多拍折叠水位（`usageWatermarkFolded`）、流式中间帧与工具 `park` 挂起腿的 `usage_status: 'unavailable'` 隔离，并保留 `hasInjectedCarryover` 内部诊断记录；已同步更新 `docs/USAGE-MAPPING.md`、`docs/CONTEXT-METER.md` 与回归测试。
+
 ## 2.6.2
 
 - **账号操作修复**：补齐缺失的 `applyToEnv`，让 `agy login`、`login --status`、`logout`、`usage --json` 与常驻 ACP 进程共用代理设置。已安装 CLI 1.5.32 时无需重新下载。

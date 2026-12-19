@@ -3149,7 +3149,7 @@ async function main() {
   });
 
   await suite('0.24.0 适配：manifest、display_name、Bash 10s 契约与 contextCards（单环无闪烁）', async () => {
-    assert.strictEqual(manifest.version, '2.6.2');
+    assert.strictEqual(manifest.version, '2.6.3');
     assert.strictEqual(manifest.engines && manifest.engines.piDesktop, '>=0.24.0');
     assert.ok(manifest.permissions.includes('ui.contextCards'));
     assert.ok(!manifest.permissions.includes('renderer.extension'), 'v2.5.2 不再挂载输入框第二圆环，不应申请 renderer.extension 权限');
@@ -3264,10 +3264,26 @@ async function main() {
       assert.strictEqual(wmTerm.prompt_tokens, 42000);
       assert.strictEqual(wmTerm.completion_tokens, 0);
       assert.strictEqual(wmTerm.total_tokens, 42000);
-      // 非终态 / 摘要 / 接续注入 / 取消 / 无可归属实测水位均保持 unavailable
+      // 压缩跨代携带（hasInjectedCarryover）终态允许刷新标准 usage，避免宿主原生圆环冻结或消失
+      const wmCarryover = serverLib.usageFor('hi', 'ok', '', { observation: { used: 42000 }, hasInjectedCarryover: true }, { terminal: true });
+      assert.strictEqual(wmCarryover.usage_status, 'watermark_terminal');
+      assert.strictEqual(wmCarryover.prompt_tokens, 42000);
+      assert.strictEqual(wmCarryover.completion_tokens, 0);
+      assert.strictEqual(wmCarryover.total_tokens, 42000);
+      const measuredCarryover = serverLib.usageFor('hi', 'ok', '', {
+        usagePromptCount: 1,
+        hasInjectedCarryover: true,
+        turnUsage: { inputTokens: 10000, cachedReadTokens: 30000, cachedWriteTokens: 0, outputTokens: 2000, thoughtTokens: 500, totalTokens: 42000 },
+        usageWatermark: 42000,
+      }, { terminal: true });
+      assert.strictEqual(measuredCarryover.usage_status, 'measured');
+      assert.strictEqual(measuredCarryover.prompt_tokens, 40000);
+      assert.strictEqual(measuredCarryover.completion_tokens, 2000);
+      assert.strictEqual(measuredCarryover.total_tokens, 42000);
+      // 非终态 / 摘要旁路 / 取消 / 无可归属实测水位均保持 unavailable
+      assert.strictEqual(serverLib.usageFor('hi', 'ok', '', { observation: { used: 42000 }, hasInjectedCarryover: true }).usage_status, 'unavailable');
       assert.strictEqual(serverLib.usageFor('hi', 'ok', '', { observation: { used: 42000 } }).usage_status, 'unavailable');
       assert.strictEqual(serverLib.usageFor('hi', 'ok', '', { observation: { used: 42000 }, isSummarize: true }, { terminal: true }).usage_status, 'unavailable');
-      assert.strictEqual(serverLib.usageFor('hi', 'ok', '', { observation: { used: 42000 }, hasInjectedCarryover: true }, { terminal: true }).usage_status, 'unavailable');
       assert.strictEqual(serverLib.usageFor('hi', 'ok', '', { observation: { used: 42000 }, task: { cancelled: true } }, { terminal: true }).usage_status, 'unavailable');
       assert.strictEqual(serverLib.usageFor('hi', 'ok', '', { observation: { used: null }, usageWatermark: 42000 }, { terminal: true }).usage_status, 'unavailable');
       assert.strictEqual(serverLib.usageFor('hi', 'ok', '', { observation: { used: 0 }, usageWatermark: 42000 }, { terminal: true }).usage_status, 'unavailable');

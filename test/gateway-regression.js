@@ -3564,8 +3564,10 @@ async function main() {
           }),
         }));
         const d3 = t3.find((e) => e.type === 'response.completed');
-        assert.equal(d3.data.response.usage.usage_status, 'unavailable');
-        assert.equal(d3.data.response.usage.input_tokens, undefined);
+        assert.equal(d3.data.response.usage.usage_status, 'watermark_terminal');
+        assert.equal(d3.data.response.usage.input_tokens, 14200);
+        assert.equal(d3.data.response.usage.output_tokens, 0);
+        assert.equal(d3.data.response.usage.total_tokens, 14200);
         assert.equal(d3.data.response.usage.context_used, 14200, '压缩后新会话应回落至真实低水位 14200');
         assert.equal(d3.data.response.output.find((o) => o.type === 'message').content[0].text, 'all done on fresh compacted session');
         assert.equal(d3.data.response.usage.input_tokens_details, undefined);
@@ -3710,8 +3712,10 @@ async function main() {
         const done2 = r2.find((e) => e.type === 'response.completed').data.response;
         assert.ok(closedSids.includes('task-sess-1'), '挂起 Task 期间父会话自身完成压缩后必须关闭旧膨胀会话 task-sess-1');
         assert.equal(sessSeq, 2, '必须切换到重建的清洁会话 task-sess-2');
-        assert.equal(done2.usage.usage_status, 'unavailable');
-        assert.equal(done2.usage.input_tokens, undefined);
+        assert.equal(done2.usage.usage_status, 'watermark_terminal');
+        assert.equal(done2.usage.input_tokens, 15800);
+        assert.equal(done2.usage.output_tokens, 0);
+        assert.equal(done2.usage.total_tokens, 15800);
         assert.equal(done2.usage.context_used, 15800, '水位必须从 890000 降至新会话真实 15800，根除连环压缩');
         const rebuiltPrompt = seenPrompts.find((x) => x.sid === 'task-sess-2');
         assert.ok(rebuiltPrompt.promptText.includes('SUBAGENT_AUDIT_REPORT_PAYLOAD'), '重建会话必须完整保留 Task 工具返回报告');
