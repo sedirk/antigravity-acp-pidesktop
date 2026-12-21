@@ -1,5 +1,14 @@
 # 变更记录
 
+## 2.6.4
+
+- **修复空会话误收续接提示、丢用户文字/附件与旧媒体回流（`lib/server.js` + `lib/bridge-turn.js` + `lib/context.js`）**：
+  - **延迟提交会话状态与未提交空会话全路径清理（`lib/server.js`）**：取消 `session/prompt` 发出前抢跑落盘 `hasDispatchedPrompt` / `dispatchedTurnSig` / `userHistory` 与 staged 元数据，改为在收到真实进展（正文、思考、工具调用、桥接工具入队、`usage_update(used>0)` 或非取消正常结束）后再提交；新建（virgin）会话首轮零进展失败或取消（含普通报错、429 冷却期断连/抢占、空闲看门狗发送 `session/cancel` 返回 `cancelled`）统一在外层异常出口关闭空会话、清除足迹与对应 `bridge.sessionId`，杜绝后续轮次误判复用空会话并仅发 `请继续完成上一条请求...`；补齐 `loadSession` 缺失的错误处理分支。
+  - **429 与安全过滤重试按进展门控并保留全部附件（`lib/server.js`）**：区分零进展首轮与已进展会话，避免零进展首轮降级为纯文本续推而丢弃原文或图片/文档块；安全过滤零进展重试改为仅替换首个主文本块，完整保留后续图片、`resource_link` 与 `text/plain` 文本附件块（同步脱敏）。
+  - **收敛 Host Reminder、保护新提问正文并统一多段用户消息合并（`lib/context.js` + `lib/bridge-turn.js` + `lib/server.js`）**：`extractHostRuntimeReminders` 仅扫描 `system` 与尾部连续 ephemeral 消息，防止历史残留 `<no_output_recovery>` / `<progress_only_recovery>` 污染后续轮次；桥接与非桥接共用 `freshTurnUserMessages`，在常规续聊及 `previous_response_id` 增量模式下均合并拆分后的连续新 `user` 图文消息；新用户提问遇 `recoveryText` 保留原文并拼接提示，纯媒体新提问不误注 `RETRY_CONTINUE_PROMPT`。
+  - **压缩/分支摘要媒体边界隔离（`lib/server.js` + `lib/bridge-turn.js`）**：`trailingUserMessages`、`lastUserImages`、`lastUserDocs`、`trailingToolMessagesAfterLastUser`、`freshTurnUserMessages` 与 `incrementalPrompt` 严格受最新压缩摘要/分支摘要边界约束，阻断摘要前旧图片与文档回流，同时为增量文本保留必要的分支摘要内容。
+  - **非桥接同会话排队串行化（`lib/server.js`）**：非桥接主通道（Chat / Responses 流式与非流式）按会话键串行化准备与发送（旁路/压缩/辅助请求不阻塞，排队中断连立即退出且不误伤活动轮次），避免前序首轮零进展关闭会话后排队请求向已关闭 SID 发包，或前序成功后排队请求复用过期 `prevUserCount` 重复灌图。
+
 ## 2.6.3
 
 - **修复压缩后 PI-Desktop 原生上下文圆环冻结或消失（`lib/server.js`）**：

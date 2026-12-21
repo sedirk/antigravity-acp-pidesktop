@@ -1222,7 +1222,7 @@ async function main() {
       }
     });
 
-    await check('gateway retries transient 429 with transport keepalive and lightweight continuation', async () => {
+    await check('gateway retries transient 429 on zero-progress fresh session with transport keepalive and full payload', async () => {
       const p = await (async () => { const s = net.createServer(); await new Promise((r) => s.listen(0, '127.0.0.1', r)); const pt = s.address().port; await new Promise((r) => s.close(r)); return pt; })();
       const seenPrompts = [];
       let acpRef;
@@ -1266,8 +1266,9 @@ async function main() {
         const rawSse = await res.text();
         assert.equal(seenPrompts.length, 3, '连续两次 429 后第 3 次重试成功');
         assert.ok(seenPrompts[0].some((b) => b.type === 'image'), '首次尝试携带原始图片与完整请求');
-        assert.equal(seenPrompts[1].length, 1, '同会话内部 429 重试转为单块轻量续推，绝不重复灌入大图');
-        assert.ok(!seenPrompts[1][0].text.includes('XXXX'), '重试块不再重复长正文');
+        assert.ok(seenPrompts[1].some((b) => b.type === 'image'), '空会话零进展 429 重试必须保留原始图片，严禁退化为裸续推');
+        assert.ok(seenPrompts[1].some((b) => String(b.text || '').includes('XXXX')), '空会话零进展 429 重试必须保留完整正文');
+        assert.ok(seenPrompts[2].some((b) => b.type === 'image') && seenPrompts[2].some((b) => String(b.text || '').includes('XXXX')), '第 3 次重试仍应保留原始图文块');
         assert.ok(!rawSse.includes('触发上游速率限制（429）') && !rawSse.includes('response.reasoning_summary_text.delta'), 'transport waiting is not model reasoning');
         assert.ok((rawSse.match(/event: response\.in_progress/g) || []).length >= 3, 'both backoffs keep the connection alive');
         assert.ok(rawSse.includes('冷却重试后成功输出'), '最终正常返回完整输出，无需宿主断流重连');
@@ -1294,6 +1295,10 @@ async function main() {
           if (method === 'session/prompt') {
             seenPrompts.push(params.prompt);
             if (seenPrompts.length === 1) {
+              acpRef.onNotification({
+                method: 'session/update',
+                params: { sessionId: 'dedup-sess-1', update: { sessionUpdate: 'agent_thought_chunk', content: { type: 'text', text: 'checking formula' } } },
+              });
               throw new Error('upstream transient socket reset');
             }
             acpRef.onNotification({
@@ -1579,7 +1584,7 @@ async function main() {
         assert.equal(chat.status, 200, 'Chat 冷却期间必须保持 200 长连接');
         const chatPrompts = seenPrompts.filter((x) => x.sid === chatSid);
         assert.equal(chatPrompts.length, 2, `Chat 侧 429 也必须在同会话内自动重试一次，实际 ${chatPrompts.length} 次`);
-        assert.ok(!chatPrompts[1].prompt.some((b) => String((b && b.text) || '').includes('CHAT_COOLDOWN_TEST')), 'Chat 重试块不得重放原始正文');
+        assert.ok(chatPrompts[1].prompt.some((b) => String((b && b.text) || '').includes('CHAT_COOLDOWN_TEST')), '空会话零进展 Chat 429 重试必须保留原始正文而非降级为裸续推');
         const chatBackoffMs = marks.chatRetryAt - marks.chatThrowAt;
         assert.ok(chatBackoffMs >= 60 && chatBackoffMs < 1500, `Chat 429 退避必须真实且短，实际 ${chatBackoffMs}ms`);
         const chatBeats = [...chat.text.matchAll(/"delta":\{\},"finish_reason":null/g)];
@@ -1631,6 +1636,10 @@ async function main() {
             }
             seenPrompts.push({ sid: params.sessionId, prompt: params.prompt });
             if (text0.includes('CANCEL_RESOLVE_TEST') && seenPrompts.filter((x) => x.sid === params.sessionId).length === 1) {
+              acpRef.onNotification({
+                method: 'session/update',
+                params: { sessionId: params.sessionId, update: { sessionUpdate: 'agent_thought_chunk', content: { type: 'text', text: 'started before cancel' } } },
+              });
               await new Promise((r) => { cancelResolve = r; });
               return { stopReason: 'cancelled' };
             }
@@ -1743,7 +1752,7 @@ async function main() {
           if (method === 'session/prompt') {
             const txt = params.prompt?.map((b) => b.text || '').join('') || '';
             callOrder.push(txt);
-            if (txt.includes('OLD_429_REQUEST')) {
+            if (txt.includes('OLD_429_REQUEST') && !txt.includes('NEW_STEER_DIRECTIVE')) {
               throw Object.assign(new Error('429 rate limit exceeded, retry after 3s'), { acp: { code: 429 } });
             }
             if (txt.includes('THROTTLE_ABORT_TEST')) {
@@ -1795,7 +1804,7 @@ async function main() {
         assert.ok(steerRes.includes('NEW_STEER_OK'), 'Steering 新请求正常完成');
         assert.ok(steerElapsed < 1500, `Steering 必须立即唤醒并终止 3s 冷却，实际耗时 ${steerElapsed}ms`);
         assert.equal(callOrder.length, 2, `上游调用顺序只能是 [旧请求, 新请求]，不能出现旧请求续推: ${JSON.stringify(callOrder)}`);
-        assert.ok(callOrder[1].includes('NEW_STEER_DIRECTIVE'));
+        assert.ok(callOrder[1].includes('OLD_429_REQUEST') && callOrder[1].includes('NEW_STEER_DIRECTIVE'), '空会话首轮零进展被 Steering 打断后应携带完整历史与新指令');
 
         // B) 第 4 轮高上下文工具回填进入 1.2s 微节流期间客户端点击停止：不得回填结果继续模型，且必须下发 session/cancel
         const tInput = [{ role: 'user', content: 'THROTTLE_ABORT_TEST' }];
@@ -3222,17 +3231,17 @@ async function main() {
             const sid = params.sessionId;
             const txt = (params.prompt || []).map((b) => b.text || '').join('\n');
             const mUrl = mcpUrlsBySid.get(sid) || '';
-            if (txt.includes('STEER_ONE')) {
-              await new Promise((r) => { releaseSlowCancel = r; });
-              return { stopReason: 'cancelled' };
+            if (txt.includes('STEER_THREE')) {
+              acpRef.onNotification({ method: 'session/update', params: { sessionId: sid, update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'EXACT_STEER_THREE_ANSWER' } } } });
+              return { stopReason: 'end_turn' };
             }
             if (txt.includes('STEER_TWO')) {
               acpRef.onNotification({ method: 'session/update', params: { sessionId: sid, update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'WRONG_STEER_TWO_ANSWER' } } } });
               return { stopReason: 'end_turn' };
             }
-            if (txt.includes('STEER_THREE')) {
-              acpRef.onNotification({ method: 'session/update', params: { sessionId: sid, update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'EXACT_STEER_THREE_ANSWER' } } } });
-              return { stopReason: 'end_turn' };
+            if (txt.includes('STEER_ONE')) {
+              await new Promise((r) => { releaseSlowCancel = r; });
+              return { stopReason: 'cancelled' };
             }
             if (txt.includes('Summarize the entire conversation')) {
               acpRef.onNotification({ method: 'session/update', params: { sessionId: sid, update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: '<summary>beta summary</summary>' } } } });
@@ -5225,6 +5234,568 @@ async function main() {
         try { fs.rmSync(dir, { recursive: true, force: true }); } catch { /* ignore */ }
       }
     });
+    await check('v2.6.4 empty-session retry protection, resumed filter/recovery text+image preservation, split multi-user merge, and post-compaction media boundary', async () => {
+      const dir = fs.mkdtempSync(path.join(require('node:os').tmpdir(), 'ag-v264-empty-retry-'));
+      const TINY_PNG = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==';
+      let sidSeq = 0;
+      const closedSids = [];
+      const promptLog = [];
+      const attemptsBySid = new Map();
+      let failMode = '';
+      const acpV264 = {
+        policyBySession: new Map(),
+        onNotification: null,
+        start: async () => {},
+        discover: async () => ({ groups: new Map(), raw: [] }),
+        cwdFor: async () => dir,
+        resolveModel: async (m) => m,
+        status: () => ({ running: true, ready: true }),
+        notify: () => {},
+        request: async (method, params) => {
+          if (method === 'session/new') {
+            sidSeq += 1;
+            return { sessionId: `v264-sid-${sidSeq}`, models: { currentModelId: 'gemini-4-neon', availableModels: [] } };
+          }
+          if (method === 'session/close') {
+            closedSids.push(params.sessionId);
+            return {};
+          }
+          if (method === 'session/prompt') {
+            const sid = params.sessionId;
+            const blocks = Array.isArray(params.prompt) ? params.prompt : [];
+            const text = blocks.map((b) => (b && b.text) || '').join('\n');
+            const imageCount = blocks.filter((b) => b && b.type === 'image').length;
+            const n = (attemptsBySid.get(sid) || 0) + 1;
+            attemptsBySid.set(sid, n);
+            promptLog.push({ sid, n, text, imageCount, blocks });
+            if (failMode === 'virgin-429-once') {
+              failMode = '';
+              throw Object.assign(new Error('429 RESOURCE_EXHAUSTED: transient rate limit'), { acp: { code: 429 } });
+            }
+            if (failMode === 'virgin-fatal-once') {
+              failMode = '';
+              throw new Error('upstream 500 internal error before dispatch');
+            }
+            if (failMode === 'resumed-filter-once') {
+              failMode = '';
+              throw new Error('Candidate was blocked due to finish_reason: PROHIBITED_CONTENT');
+            }
+            acpV264.onNotification({
+              method: 'session/update',
+              params: { sessionId: sid, update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: `OK_${sid}_${n}` } } },
+            });
+            return { stopReason: 'end_turn' };
+          }
+          return {};
+        },
+      };
+      const gw = createGateway({
+        acp: acpV264,
+        limiter: { run: (f) => f(), stats: () => ({}) },
+        getConfig: () => ({
+          ...config,
+          source: path.join(dir, 'config.json'),
+          rateLimitMaxRetries: 2,
+          rateLimitRetryBaseMs: 20,
+          contentFilterMaxRetries: 2,
+        }),
+        log: () => {},
+      });
+      const p = await gw.listen([0]);
+      const tools = [{ type: 'function', name: 'Read', parameters: { type: 'object', properties: { path: { type: 'string' } } } }];
+      const postResp = async (body) => {
+        const res = await fetch(`http://127.0.0.1:${p}/v1/responses`, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify(body),
+        });
+        return { status: res.status, text: await res.text() };
+      };
+      try {
+        // 1) Virgin session zero-progress 429 retry must keep full flattened history + image + '?' (never bare RETRY_CONTINUE_PROMPT)
+        failMode = 'virgin-429-once';
+        const r1 = await postResp({
+          model: 'gemini-4-neon',
+          stream: true,
+          prompt_cache_key: 'v264-virgin-429',
+          tools,
+          input: [
+            { role: 'user', content: '检查服务器内存 D0 识别问题' },
+            { role: 'assistant', content: '请把塔式机箱平放重启测试' },
+            { role: 'user', content: [{ type: 'input_text', text: '?' }, { type: 'input_image', image_url: TINY_PNG }] },
+          ],
+        });
+        assert.equal(r1.status, 200);
+        assert.ok(r1.text.includes('OK_v264-sid-1_2'), `virgin 429 retry should complete on attempt 2: ${r1.text}`);
+        const v429Calls = promptLog.filter((x) => x.sid === 'v264-sid-1');
+        assert.equal(v429Calls.length, 2, 'virgin session should retry once in-place after 429');
+        assert.equal(v429Calls[1].imageCount, 1, 'zero-progress 429 retry must keep image block');
+        assert.ok(v429Calls[1].text.includes('检查服务器内存 D0 识别问题') && v429Calls[1].text.includes('?'), 'zero-progress 429 retry must keep full history and user text');
+        assert.ok(!v429Calls[1].text.includes('请继续完成上一条请求'), 'zero-progress 429 retry must never degrade to bare RETRY_CONTINUE_PROMPT');
+
+        // 2) Virgin session zero-progress fatal error must close/purge uncommitted session so host retry replays full history + image
+        const fatalInput = [
+          { role: 'user', content: '先前步骤：平放机箱检查 D0' },
+          { role: 'assistant', content: '开机后告诉我识别结果' },
+          { role: 'user', content: [{ type: 'input_text', text: '查看当前 BIOS 截图' }, { type: 'input_image', image_url: TINY_PNG }] },
+        ];
+        failMode = 'virgin-fatal-once';
+        const r2Err = await postResp({
+          model: 'gemini-4-neon',
+          stream: true,
+          prompt_cache_key: 'v264-virgin-fatal',
+          tools,
+          input: fatalInput,
+        });
+        assert.ok(r2Err.text.includes('response.failed') || r2Err.text.includes('upstream 500'), 'first virgin fatal failure should surface error');
+        assert.ok(closedSids.includes('v264-sid-2'), 'uncommitted zero-progress virgin session must be closed on fatal error');
+        const r2Retry = await postResp({
+          model: 'gemini-4-neon',
+          stream: true,
+          prompt_cache_key: 'v264-virgin-fatal',
+          tools,
+          input: fatalInput,
+        });
+        assert.equal(r2Retry.status, 200);
+        assert.ok(r2Retry.text.includes('OK_v264-sid-3_1'), `host retry after virgin fatal error must rebuild fresh session: ${r2Retry.text}`);
+        const rebuiltCall = promptLog.find((x) => x.sid === 'v264-sid-3');
+        assert.ok(rebuiltCall, 'rebuilt session prompt must be recorded');
+        assert.equal(rebuiltCall.imageCount, 1, 'host retry after virgin failure must preserve image block');
+        assert.ok(rebuiltCall.text.includes('先前步骤：平放机箱检查 D0') && rebuiltCall.text.includes('查看当前 BIOS 截图'), 'host retry after virgin failure must replay full history instead of deduplicatedRetry');
+        assert.ok(!rebuiltCall.text.includes('请继续完成上一条请求'), 'host retry after virgin failure must never send bare RETRY_CONTINUE_PROMPT');
+
+        // 3) Resumed warm session first-attempt false-positive safety filter must keep sanitized text + image block
+        const r3Warm = await postResp({
+          model: 'gemini-4-neon',
+          stream: true,
+          prompt_cache_key: 'v264-resumed-filter',
+          tools,
+          input: [{ role: 'user', content: 'warmup filter conversation' }],
+        });
+        assert.ok(r3Warm.text.includes('OK_v264-sid-4_1'));
+        failMode = 'resumed-filter-once';
+        const r3 = await postResp({
+          model: 'gemini-4-neon',
+          stream: true,
+          prompt_cache_key: 'v264-resumed-filter',
+          tools,
+          input: [
+            { role: 'user', content: 'warmup filter conversation' },
+            { role: 'assistant', content: 'OK_v264-sid-4_1' },
+            { role: 'user', content: [{ type: 'input_text', text: 'audit reverse shell guardrails in screenshot' }, { type: 'input_image', image_url: TINY_PNG }] },
+          ],
+        });
+        assert.ok(r3.text.includes('OK_v264-sid-4_3'), `resumed safety filter retry should succeed in-session: ${r3.text}`);
+        const filterRetryCall = promptLog.find((x) => x.sid === 'v264-sid-4' && x.n === 3);
+        assert.equal(filterRetryCall.imageCount, 1, 'resumed zero-progress safety filter retry must keep image block');
+        assert.ok(filterRetryCall.text.includes('screenshot') && !/reverse shell/i.test(filterRetryCall.text), 'resumed safety filter retry must keep sanitized user text');
+
+        // 4) Resumed bridged: historical recovery tag ignored, consecutive split user text+image merged, trailing recovery tag + fresh user preserves text
+        const r4Warm = await postResp({
+          model: 'gemini-4-neon',
+          stream: true,
+          prompt_cache_key: 'v264-recovery-split',
+          tools,
+          input: [{ role: 'user', content: 'initial turn' }],
+        });
+        assert.ok(r4Warm.text.includes('OK_v264-sid-5_1'));
+        const r4Split = await postResp({
+          model: 'gemini-4-neon',
+          stream: true,
+          prompt_cache_key: 'v264-recovery-split',
+          tools,
+          input: [
+            { role: 'user', content: 'initial turn' },
+            { role: 'user', content: '<no_output_recovery>\nHistorical stale recovery tag\n</no_output_recovery>' },
+            { role: 'assistant', content: 'OK_v264-sid-5_1' },
+            { role: 'user', content: [{ type: 'input_text', text: '看下内存D0识别结果' }] },
+            { role: 'user', content: [{ type: 'input_image', image_url: TINY_PNG }] },
+          ],
+        });
+        assert.ok(r4Split.text.includes('OK_v264-sid-5_2'));
+        const splitCall = promptLog.find((x) => x.sid === 'v264-sid-5' && x.n === 2);
+        assert.equal(splitCall.imageCount, 1, 'split multi-user turn must preserve image block');
+        assert.ok(splitCall.text.includes('看下内存D0识别结果'), 'split multi-user turn must preserve preceding user text');
+        assert.ok(!splitCall.text.includes('<no_output_recovery>'), 'historical recovery tag must not hijack new user turn');
+
+        const r4Rec = await postResp({
+          model: 'gemini-4-neon',
+          stream: true,
+          prompt_cache_key: 'v264-recovery-split',
+          instructions: 'Base system\n\n<no_output_recovery>\nProduce a complete response.\n</no_output_recovery>',
+          tools,
+          input: [
+            { role: 'user', content: 'initial turn' },
+            { role: 'assistant', content: 'OK_v264-sid-5_1' },
+            { role: 'user', content: [{ type: 'input_text', text: '看下内存D0识别结果' }] },
+            { role: 'user', content: [{ type: 'input_image', image_url: TINY_PNG }] },
+            { role: 'assistant', content: 'OK_v264-sid-5_2' },
+            { role: 'user', content: '顺便查下 BERT 日志' },
+          ],
+        });
+        assert.ok(r4Rec.text.includes('OK_v264-sid-5_3'));
+        const recCall = promptLog.find((x) => x.sid === 'v264-sid-5' && x.n === 3);
+        assert.ok(recCall.text.includes('顺便查下 BERT 日志') && recCall.text.includes('<no_output_recovery>'), 'bridged fresh user turn with recovery tag must preserve user text');
+
+        // 4b) Non-bridged resumed: recovery tag + fresh user preserves text; image-only fresh user does not inject RETRY_CONTINUE_PROMPT
+        const rNbWarm = await postResp({
+          model: 'gemini-4-neon',
+          stream: false,
+          prompt_cache_key: 'v264-nonbridged-recovery',
+          input: [{ role: 'user', content: 'nb warmup' }],
+        });
+        assert.equal(rNbWarm.status, 200);
+        const rNbRec = await postResp({
+          model: 'gemini-4-neon',
+          stream: false,
+          prompt_cache_key: 'v264-nonbridged-recovery',
+          instructions: 'Base system\n\n<no_output_recovery>\nProduce a complete response.\n</no_output_recovery>',
+          input: [
+            { role: 'user', content: 'nb warmup' },
+            { role: 'assistant', content: 'OK_v264-sid-6_1' },
+            { role: 'user', content: '非桥接新提问不能丢' },
+          ],
+        });
+        assert.equal(rNbRec.status, 200);
+        const nbRecCall = promptLog.find((x) => x.sid === 'v264-sid-6' && x.n === 2);
+        assert.ok(nbRecCall.text.includes('非桥接新提问不能丢') && nbRecCall.text.includes('<no_output_recovery>'), 'non-bridged fresh user turn with recovery tag must preserve user text');
+
+        const rNbImgOnly = await postResp({
+          model: 'gemini-4-neon',
+          stream: false,
+          prompt_cache_key: 'v264-nonbridged-recovery',
+          input: [
+            { role: 'user', content: 'nb warmup' },
+            { role: 'assistant', content: 'OK_v264-sid-6_1' },
+            { role: 'user', content: '非桥接新提问不能丢' },
+            { role: 'assistant', content: 'OK_v264-sid-6_2' },
+            { role: 'user', content: [{ type: 'input_image', image_url: TINY_PNG }] },
+          ],
+        });
+        assert.equal(rNbImgOnly.status, 200);
+        const nbImgCall = promptLog.find((x) => x.sid === 'v264-sid-6' && x.n === 3);
+        assert.equal(nbImgCall.imageCount, 1, 'image-only non-bridged user turn must forward image block');
+        assert.ok(!nbImgCall.text.includes('请继续完成上一条请求'), 'image-only non-bridged user turn must not inject RETRY_CONTINUE_PROMPT');
+
+        // 5) Post-compaction replay without new user message must NOT re-inject pre-compaction old image
+        const r5 = await postResp({
+          model: 'gemini-4-neon',
+          stream: true,
+          prompt_cache_key: 'v264-compact-media',
+          tools,
+          input: [
+            { role: 'user', content: [{ type: 'input_text', text: '旧轮次截图' }, { type: 'input_image', image_url: TINY_PNG }] },
+            { role: 'assistant', content: '已分析旧图' },
+            { role: 'user', content: 'The conversation history before this point was compacted into the following summary:\n<summary>\n已分析旧图，继续检查机箱\n</summary>' },
+          ],
+        });
+        assert.equal(r5.status, 200);
+        const compactCall = promptLog.find((x) => x.sid === 'v264-sid-7');
+        assert.ok(compactCall, 'post-compaction call must be recorded');
+        assert.equal(compactCall.imageCount, 0, 'post-compaction replay without new user turn must not leak pre-compaction old image');
+      } finally {
+        gw.close();
+        try { fs.rmSync(dir, { recursive: true, force: true }); } catch { /* ignore */ }
+      }
+    });
+
+    await check('v2.6.4 P1 regressions: bridged delta merge, queued non-bridged serialization, branch media boundary, filter text-doc retention, and virgin cancel cleanup', async () => {
+      const dir = fs.mkdtempSync(path.join(require('node:os').tmpdir(), 'acp-v264-p1-'));
+      const TINY_PNG = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=';
+      const OLD_DOC_B64 = Buffer.from('OLD_DOC_SECRET_BEFORE_BRANCH', 'utf8').toString('base64');
+      const NEW_DOC_B64 = Buffer.from('DOC_ATTACHMENT_PAYLOAD_KEEP', 'utf8').toString('base64');
+      let sidSeq = 0;
+      const promptLog = [];
+      const closedSids = [];
+      const cancelledSids = [];
+      const blockedPrompts = new Map();
+      let acpRef = null;
+      let filterOnceDone = false;
+      const acpMock = {
+        policyBySession: new Map(),
+        onNotification: null,
+        start: async () => {},
+        discover: async () => ({ groups: new Map(), raw: [] }),
+        cwdFor: async () => dir,
+        resolveModel: async (m) => m,
+        status: () => ({ running: true, ready: true }),
+        notify: (method, params) => {
+          if (method === 'session/cancel' && params?.sessionId) {
+            cancelledSids.push(params.sessionId);
+            const entry = blockedPrompts.get(params.sessionId);
+            if (entry && entry.onCancel) entry.onCancel();
+          }
+        },
+        request: async (method, params) => {
+          if (method === 'session/new') {
+            sidSeq += 1;
+            return { sessionId: `p1-sid-${sidSeq}`, models: { currentModelId: 'gemini-4-neon', availableModels: [] } };
+          }
+          if (method === 'session/close') {
+            closedSids.push(params.sessionId);
+            return {};
+          }
+          if (method === 'session/set_model' || method === 'session/set_config_option') return {};
+          if (method === 'session/prompt') {
+            const sid = params.sessionId;
+            const blocks = Array.isArray(params.prompt) ? params.prompt : [];
+            const fullText = blocks.filter((b) => b && b.type === 'text').map((b) => b.text || '').join('\n<<<BLK>>>\n');
+            const imageCount = blocks.filter((b) => b && b.type === 'image').length;
+            const rec = { sid, blocks, fullText, primaryText: (blocks[0] && blocks[0].text) || '', imageCount };
+            promptLog.push(rec);
+
+            if (fullText.includes('P1_QUEUE_FAIL_A')) {
+              await new Promise((resolve) => { blockedPrompts.set(sid, { release: resolve }); });
+              blockedPrompts.delete(sid);
+              throw Object.assign(new Error('upstream synthetic failure'), { code: 'ACP_ERROR' });
+            }
+            if (fullText.includes('P1_QUEUE_OK_A')) {
+              await new Promise((resolve) => { blockedPrompts.set(sid, { release: resolve }); });
+              blockedPrompts.delete(sid);
+              acpRef.onNotification({
+                method: 'session/update',
+                params: { sessionId: sid, update: { sessionUpdate: 'agent_message_chunk', content: { text: 'OK_QUEUE_A' } } },
+              });
+              return { stopReason: 'end_turn' };
+            }
+            if (fullText.includes('P1_FILTER_DOC_CASE') && !filterOnceDone) {
+              filterOnceDone = true;
+              throw new Error('response was blocked by safety filter');
+            }
+            if (fullText.includes('P1_VIRGIN_429_ABORT')) {
+              throw Object.assign(new Error('429 rate limit exceeded, retry after 5s'), { acp: { code: 429 } });
+            }
+            if (fullText.includes('P1_VIRGIN_IDLE_CANCEL')) {
+              return await new Promise((resolve) => {
+                blockedPrompts.set(sid, {
+                  onCancel: () => {
+                    blockedPrompts.delete(sid);
+                    resolve({ stopReason: 'cancelled' });
+                  },
+                });
+              });
+            }
+
+            acpRef.onNotification({
+              method: 'session/update',
+              params: { sessionId: sid, update: { sessionUpdate: 'agent_message_chunk', content: { text: `OK_${sid}` } } },
+            });
+            return { stopReason: 'end_turn' };
+          }
+          return {};
+        },
+      };
+      acpRef = acpMock;
+      const gw = createGateway({
+        acp: acpMock,
+        limiter: { run: (f) => f(), stats: () => ({}) },
+        getConfig: () => ({
+          ...config,
+          source: path.join(dir, 'config.json'),
+          defaultModel: 'gemini-4-neon',
+          toolPolicy: 'read-only',
+          bridgeTools: true,
+          rateLimitMaxRetries: 2,
+          rateLimitRetryBaseMs: 3000,
+          contentFilterMaxRetries: 1,
+          promptIdleTimeoutMs: 2000,
+          maxConcurrentRequests: 4,
+        }),
+        log: () => {},
+      });
+      const port = await gw.listen([0]);
+      const postResp = async (body, signal) => {
+        const res = await fetch(`http://127.0.0.1:${port}/v1/responses`, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify(body),
+          signal,
+        });
+        return { status: res.status, text: await res.text() };
+      };
+      const tools = [{ type: 'function', name: 'Read', description: 'read', parameters: { type: 'object', properties: {} } }];
+      const waitForBlocked = async (sid, ms = 3000) => {
+        const end = Date.now() + ms;
+        while (Date.now() < end) {
+          if (blockedPrompts.has(sid)) return;
+          await new Promise((r) => setTimeout(r, 15));
+        }
+        throw new Error(`timeout waiting for blocked sid ${sid}`);
+      };
+
+      try {
+        // P1 #1: Bridged previous_response_id delta request with split [user(text), user(image)]
+        const r1a = await postResp({
+          model: 'gemini-4-neon',
+          stream: true,
+          prompt_cache_key: 'p1-delta-bridge',
+          tools,
+          input: [{ role: 'user', content: '桥接预热首轮' }],
+        });
+        assert.equal(r1a.status, 200);
+        const respIdMatch = /"id":"(resp_[^"]+)"/.exec(r1a.text);
+        assert.ok(respIdMatch, 'bridged warmup must emit response id');
+        const r1b = await postResp({
+          model: 'gemini-4-neon',
+          stream: true,
+          previous_response_id: respIdMatch[1],
+          tools,
+          input: [
+            { role: 'user', content: '增量拆分正文不能丢' },
+            { role: 'user', content: [{ type: 'input_image', image_url: TINY_PNG }] },
+          ],
+        });
+        assert.equal(r1b.status, 200);
+        const deltaCall = promptLog[promptLog.length - 1];
+        assert.equal(deltaCall.sid, 'p1-sid-1', 'bridged delta must reuse warmed session');
+        assert.ok(deltaCall.primaryText.includes('增量拆分正文不能丢'), 'bridged delta split user must preserve text');
+        assert.equal(deltaCall.imageCount, 1, 'bridged delta split user must preserve image');
+
+        // P1 #2a: Non-bridged queued B while virgin A fails zero-progress -> B prepares fresh SID and succeeds 200
+        const p2aA = postResp({
+          model: 'gemini-4-neon',
+          stream: false,
+          prompt_cache_key: 'p1-queue-fail',
+          input: [{ role: 'user', content: 'P1_QUEUE_FAIL_A' }],
+        });
+        await waitForBlocked('p1-sid-2');
+        const p2aB = postResp({
+          model: 'gemini-4-neon',
+          stream: false,
+          prompt_cache_key: 'p1-queue-fail',
+          input: [{ role: 'user', content: 'P1_QUEUE_B_AFTER_FAIL' }],
+        });
+        await new Promise((r) => setTimeout(r, 40));
+        blockedPrompts.get('p1-sid-2').release();
+        const [res2aA, res2aB] = await Promise.all([p2aA, p2aB]);
+        assert.equal(res2aA.status, 502);
+        assert.equal(res2aB.status, 200, 'queued non-bridged request must re-prepare fresh SID after virgin failure');
+        assert.ok(closedSids.includes('p1-sid-2'), 'failed virgin SID must be closed');
+        const call2aB = promptLog[promptLog.length - 1];
+        assert.notEqual(call2aB.sid, 'p1-sid-2', 'queued request must not hit closed virgin SID');
+        assert.ok(call2aB.primaryText.includes('P1_QUEUE_B_AFTER_FAIL'));
+
+        // P1 #2b: Non-bridged queued B while virgin A succeeds with image -> B resumes without replaying A's image
+        const p2bA = postResp({
+          model: 'gemini-4-neon',
+          stream: false,
+          prompt_cache_key: 'p1-queue-ok',
+          input: [{ role: 'user', content: [{ type: 'input_text', text: 'P1_QUEUE_OK_A' }, { type: 'input_image', image_url: TINY_PNG }] }],
+        });
+        await waitForBlocked('p1-sid-4');
+        const p2bB = postResp({
+          model: 'gemini-4-neon',
+          stream: false,
+          prompt_cache_key: 'p1-queue-ok',
+          input: [
+            { role: 'user', content: [{ type: 'input_text', text: 'P1_QUEUE_OK_A' }, { type: 'input_image', image_url: TINY_PNG }] },
+            { role: 'assistant', content: 'OK_QUEUE_A' },
+            { role: 'user', content: 'P1_QUEUE_B_FOLLOWUP' },
+          ],
+        });
+        await new Promise((r) => setTimeout(r, 40));
+        blockedPrompts.get('p1-sid-4').release();
+        const [res2bA, res2bB] = await Promise.all([p2bA, p2bB]);
+        assert.equal(res2bA.status, 200);
+        assert.equal(res2bB.status, 200);
+        const call2bB = promptLog[promptLog.length - 1];
+        assert.equal(call2bB.sid, 'p1-sid-4', 'queued B must resume succeeded A session');
+        assert.equal(call2bB.imageCount, 0, 'queued B must not replay A image');
+        assert.ok(call2bB.primaryText.includes('P1_QUEUE_B_FOLLOWUP'));
+
+        // P1 #3: Branch summary boundary blocks pre-branch images/docs while keeping branch summary text (bridged + non-bridged)
+        for (const [modeKey, modeTools, modeStream] of [['p1-branch-bridge', tools, true], ['p1-branch-nb', undefined, false]]) {
+          const rWarm = await postResp({
+            model: 'gemini-4-neon',
+            stream: modeStream,
+            prompt_cache_key: modeKey,
+            ...(modeTools ? { tools: modeTools } : {}),
+            input: [{ role: 'user', content: '初始提问' }],
+          });
+          assert.equal(rWarm.status, 200);
+          const rBranch = await postResp({
+            model: 'gemini-4-neon',
+            stream: modeStream,
+            prompt_cache_key: modeKey,
+            ...(modeTools ? { tools: modeTools } : {}),
+            input: [
+              { role: 'user', content: '初始提问' },
+              { role: 'assistant', content: '初始回复' },
+              {
+                role: 'user',
+                content: [
+                  { type: 'input_text', text: '分支前旧提问' },
+                  { type: 'input_image', image_url: TINY_PNG },
+                  { type: 'input_file', filename: 'old.txt', file_data: `data:text/plain;base64,${OLD_DOC_B64}` },
+                ],
+              },
+              { role: 'assistant', content: '旧分支回复' },
+              { role: 'user', content: 'The following is a summary of a branch that this conversation came back from:\nBRANCH_SUMMARY_KEEP_TEXT' },
+              { role: 'user', content: '分支后新提问' },
+            ],
+          });
+          assert.equal(rBranch.status, 200);
+          const branchCall = promptLog[promptLog.length - 1];
+          assert.equal(branchCall.imageCount, 0, `${modeKey}: pre-branch image must not leak`);
+          assert.ok(!branchCall.fullText.includes('OLD_DOC_SECRET_BEFORE_BRANCH'), `${modeKey}: pre-branch doc must not leak`);
+          assert.ok(branchCall.fullText.includes('BRANCH_SUMMARY_KEEP_TEXT'), `${modeKey}: branch summary text must be preserved`);
+          assert.ok(branchCall.fullText.includes('分支后新提问'), `${modeKey}: fresh user question must be preserved`);
+        }
+
+        // P1 #4: Safety filter retry on virgin turn preserves both image and text/plain doc attachment block
+        const r4 = await postResp({
+          model: 'gemini-4-neon',
+          stream: false,
+          prompt_cache_key: 'p1-filter-doc',
+          input: [{
+            role: 'user',
+            content: [
+              { type: 'input_text', text: 'P1_FILTER_DOC_CASE 请分析文本附件与截图' },
+              { type: 'input_image', image_url: TINY_PNG },
+              { type: 'input_file', filename: 'notes.txt', file_data: `data:text/plain;base64,${NEW_DOC_B64}` },
+            ],
+          }],
+        });
+        assert.equal(r4.status, 200);
+        const filterRetryCall = promptLog[promptLog.length - 1];
+        assert.equal(filterRetryCall.imageCount, 1, 'filter retry must keep image block');
+        assert.ok(filterRetryCall.fullText.includes('DOC_ATTACHMENT_PAYLOAD_KEEP'), 'filter retry must keep text/plain attachment block');
+        assert.ok(filterRetryCall.primaryText.includes('安全工程上下文声明'), 'filter retry must include engineering note');
+
+        // P1 #5a: Virgin 429 cooldown disconnect closes empty session and removes it from listSessions
+        const ac429 = new AbortController();
+        const p5a = postResp({
+          model: 'gemini-4-neon',
+          stream: true,
+          prompt_cache_key: 'p1-virgin-429-abort',
+          input: [{ role: 'user', content: 'P1_VIRGIN_429_ABORT' }],
+        }, ac429.signal).catch(() => null);
+        await new Promise((r) => setTimeout(r, 120));
+        ac429.abort();
+        await p5a;
+        await new Promise((r) => setTimeout(r, 120));
+        const sid429 = promptLog.find((x) => x.fullText.includes('P1_VIRGIN_429_ABORT'))?.sid;
+        assert.ok(sid429 && closedSids.includes(sid429), 'virgin session aborted during 429 cooldown must be closed');
+        assert.ok(!gw.listSessions().some((s) => s.sessionId === sid429), 'closed virgin 429 session must not linger in listSessions');
+
+        // P1 #5b: Virgin idle watchdog cancel returning stopReason=cancelled closes empty session
+        const r5b = await postResp({
+          model: 'gemini-4-neon',
+          stream: false,
+          prompt_cache_key: 'p1-virgin-idle-cancel',
+          input: [{ role: 'user', content: 'P1_VIRGIN_IDLE_CANCEL' }],
+        });
+        assert.equal(r5b.status, 502);
+        const sidIdle = promptLog.find((x) => x.fullText.includes('P1_VIRGIN_IDLE_CANCEL'))?.sid;
+        assert.ok(sidIdle && cancelledSids.includes(sidIdle), 'idle watchdog must send session/cancel');
+        assert.ok(closedSids.includes(sidIdle), 'virgin session cancelled by idle watchdog must be closed');
+        assert.ok(!gw.listSessions().some((s) => s.sessionId === sidIdle), 'closed virgin idle session must not linger in listSessions');
+      } finally {
+        gw.close();
+        try { fs.rmSync(dir, { recursive: true, force: true }); } catch { /* ignore */ }
+      }
+    });
+
     console.log(`${passed}/${passed} behavioral tests passed`);
   } finally { gateway.close(); }
 }

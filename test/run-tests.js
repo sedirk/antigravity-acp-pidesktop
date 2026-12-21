@@ -2595,6 +2595,7 @@ async function main() {
       const ws = tempDir('p1-hot-ws');
       let phase = 'warm';
       let promptCount = 0;
+      let hotSid = 0;
       const acpHot = {
         policyBySession: new Map(),
         onNotification: null,
@@ -2607,7 +2608,8 @@ async function main() {
         notify: () => {},
         request: async (method, params) => {
           if (method === 'session/new') {
-            return { sessionId: 'sid-hot-1', models: { currentModelId: 'gemini-4-neon-extra_high', availableModels: [] } };
+            hotSid += 1;
+            return { sessionId: `sid-hot-${hotSid}`, models: { currentModelId: 'gemini-4-neon-extra_high', availableModels: [] } };
           }
           if (method === 'session/load') {
             // 热恢复返回的模型停留在 high，与当前请求的 extra_high 不一致
@@ -2656,17 +2658,19 @@ async function main() {
         log: () => {},
       });
       const port = await gw.listen([0]);
-      const postHot = async (input) => {
+      const postHot = async (input, cacheKey = 'hot-key') => {
         const r = await fetch(`http://127.0.0.1:${port}/v1/responses`, {
           method: 'POST',
           headers: { 'content-type': 'application/json' },
-          body: JSON.stringify({ model: 'gemini-4-neon-extra_high', stream: false, prompt_cache_key: 'hot-key', input }),
+          body: JSON.stringify({ model: 'gemini-4-neon-extra_high', stream: false, prompt_cache_key: cacheKey, input }),
         });
         return { status: r.status, json: await r.json() };
       };
       try {
-        const warm = await postHot([{ role: 'user', content: 'hi' }]);
+        const warm = await postHot([{ role: 'user', content: 'hi' }], 'hot-key');
         assert.strictEqual(warm.status, 200);
+        const warmConc = await postHot([{ role: 'user', content: 'hi' }], 'hot-key-conc');
+        assert.strictEqual(warmConc.status, 200);
 
         phase = 'loopback-drop';
         promptCount = 0;
@@ -2674,7 +2678,7 @@ async function main() {
           { role: 'user', content: 'hi' },
           { role: 'assistant', content: 'warm-ok' },
           { role: 'user', content: 'trigger loopback recovery' },
-        ]);
+        ], 'hot-key');
         assert.ok(rLoop.status >= 400);
         assert.strictEqual(rLoop.json.error.code, 'MODEL_SWITCH_FAILED', '回环断连热恢复 set_model 失败必须透传 MODEL_SWITCH_FAILED');
         assert.strictEqual(promptCount, 1, 'set_model 失败后严禁在旧模型上继续发送第二次 session/prompt');
@@ -2685,7 +2689,7 @@ async function main() {
           { role: 'user', content: 'hi' },
           { role: 'assistant', content: 'warm-ok' },
           { role: 'user', content: 'trigger concurrent conflict recovery' },
-        ]);
+        ], 'hot-key-conc');
         assert.ok(rConc.status >= 400);
         assert.strictEqual(rConc.json.error.code, 'MODEL_SWITCH_FAILED', '并发冲突热重载 set_model 失败必须透传 MODEL_SWITCH_FAILED');
         assert.strictEqual(promptCount, 2, '第 2 次冲突触发 load+set_model 失败后严禁发送第 3 次 session/prompt');
@@ -3149,7 +3153,7 @@ async function main() {
   });
 
   await suite('0.24.0 适配：manifest、display_name、Bash 10s 契约与 contextCards（单环无闪烁）', async () => {
-    assert.strictEqual(manifest.version, '2.6.3');
+    assert.strictEqual(manifest.version, '2.6.4');
     assert.strictEqual(manifest.engines && manifest.engines.piDesktop, '>=0.24.0');
     assert.ok(manifest.permissions.includes('ui.contextCards'));
     assert.ok(!manifest.permissions.includes('renderer.extension'), 'v2.5.2 不再挂载输入框第二圆环，不应申请 renderer.extension 权限');

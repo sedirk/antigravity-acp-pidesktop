@@ -1813,6 +1813,66 @@ test('v2.4.3 host-native reuse: dual-version <context_budget>, new_context, <no_
   }
 });
 
+test('v2.6.4 extractHostRuntimeReminders ignores historical recovery tags and lastUserImages/Docs stop at compaction & branch summaries', () => {
+  const {
+    extractHostRuntimeReminders,
+    lastUserImages,
+    lastUserDocs,
+  } = require('../lib/server.js');
+
+  const histMessages = [
+    { role: 'system', content: 'Base system prompt' },
+    user('first question'),
+    user('<no_output_recovery>\nOld recovery tag in history\n</no_output_recovery>'),
+    assistant('recovered old answer'),
+    user('brand new user question'),
+  ];
+  const histRem = extractHostRuntimeReminders(histMessages);
+  assert.equal(histRem.recoveryText, '', 'historical recovery message before a new user turn must not leak into recoveryText');
+
+  const trailingMessages = [
+    { role: 'system', content: 'Base system prompt' },
+    user('first question'),
+    user('<progress_only_recovery>\nTrailing active recovery tag\n</progress_only_recovery>'),
+  ];
+  const trailingRem = extractHostRuntimeReminders(trailingMessages);
+  assert.ok(trailingRem.recoveryText.includes('<progress_only_recovery>'), 'trailing ephemeral recovery message must still be extracted');
+
+  const sysMessages = [
+    { role: 'system', content: 'Base system prompt\n\n<no_output_recovery>\nSystem recovery tag\n</no_output_recovery>' },
+    user('first question'),
+  ];
+  const sysRem = extractHostRuntimeReminders(sysMessages);
+  assert.ok(sysRem.recoveryText.includes('<no_output_recovery>'), 'system-level recovery tag must still be extracted');
+
+  const oldImg = 'data:image/png;base64,OLDIMG';
+  const newImg = 'data:image/png;base64,NEWIMG';
+  const oldDoc = { name: 'old.txt', mimeType: 'text/plain', inlineText: 'old doc' };
+  const newDoc = { name: 'new.txt', mimeType: 'text/plain', inlineText: 'new doc' };
+  const compactedNoNewUser = [
+    { role: 'user', content: 'old question', images: [oldImg], documents: [oldDoc] },
+    assistant('old answer'),
+    user(checkpoint('Compacted state without new user prompt')),
+  ];
+  assert.deepEqual(lastUserImages(compactedNoNewUser), [], 'lastUserImages must stop at compaction summary boundary');
+  assert.deepEqual(lastUserDocs(compactedNoNewUser), [], 'lastUserDocs must stop at compaction summary boundary');
+
+  const branchSummaryNoNewUser = [
+    { role: 'user', content: 'old question', images: [oldImg], documents: [oldDoc] },
+    assistant('old answer'),
+    user('The following is a summary of a branch that this conversation came back from:\nBranch completed.'),
+  ];
+  assert.deepEqual(lastUserImages(branchSummaryNoNewUser), [], 'lastUserImages must stop at branch summary boundary');
+  assert.deepEqual(lastUserDocs(branchSummaryNoNewUser), [], 'lastUserDocs must stop at branch summary boundary');
+
+  const compactedWithNewUser = [
+    ...compactedNoNewUser,
+    { role: 'user', content: 'after compaction', images: [newImg], documents: [newDoc] },
+  ];
+  assert.deepEqual(lastUserImages(compactedWithNewUser), [newImg], 'new user images after compaction must be preserved');
+  assert.deepEqual(lastUserDocs(compactedWithNewUser), [newDoc], 'new user docs after compaction must be preserved');
+});
+
 (async () => {
   let passed = 0;
   for (const { name, fn } of tests) {
