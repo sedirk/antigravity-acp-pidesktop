@@ -1,5 +1,12 @@
 # 变更记录
 
+## 2.6.5
+
+- **修复打断重开/历史回滚/重新生成残留旧会话状态与运行时重启后桥接工具丢失（`lib/server.js` + `lib/bridge-turn.js` + `lib/session-store.js`）**：
+  - **统一分支修订与打断重开检测（`lib/server.js` + `lib/session-store.js`）**：新增 `detectBranchRevision` 并在 `validateTurnBudget` 与 `sessionFor` 中复用，统一覆盖 `userHistory` 长度缩短（历史回滚截断）、前缀差异、以及同提问重新生成/重开（结合 `turnDeliveredOutput`、`seenFullHistory`、无显式宿主键 `noExplicitHostKey` 与 `!dispatchedTurnSig && !turnOpen` 判定），消除重开后残留旧会话状态与无显式 `prompt_cache_key` 时的哈希碰撞；同时去除 `hit.inflight > 0` 跳过分支检测的漏洞，在检测到分支改写或系统指令变更时先抢占挂起工具并等待旧轮次收尾再彻底清理 `sessions`、`sessionStore`、`activeTurnState`、`knownBridgedCalls` 与 bridge 残留状态。
+  - **跨重启状态持久化与中断去重精准区分（`lib/server.js` + `lib/session-store.js`）**：持久化 `interrupted`、`seenFullHistory`、`turnDeliveredOutput`（`invalidated: true` 时自动清零，兼容旧版 `sessions.json`）；仅在零输出/仅 thinking 中断后原样重发时保留 `deduplicatedRetry` 复用，已在正文、原生工具或桥接工具产出实质输出后的重开与跨重启 `session/load` 均严格隔离重建，不影响正常多轮增量、换模型与 virgin 429 重试契约。
+  - **运行时退出/重启与自愈后桥接 MCP 工具不丢失（`lib/server.js` + `lib/bridge-turn.js`）**：引入独立于 `clearAllBridges` 的 `bridgeToolsByKey` 工具定义缓存并在 `ensureBridgeServer`、`ensureRuntime()`、`sessionFor`、loopback 自愈、并发热重载与 filter salvage 路径中先恢复工具定义与缺失的活跃 `bridge` 注册，防止运行时重启清空 `bridges` 后 `tools/list` 返回空列表或 `tools/call` 丢失目标 bridge；同步加固 `isCurrent()` 与 `!bridges.has(key)` 守卫，防止被新请求取代的旧轮次覆盖新 bridge。
+
 ## 2.6.4
 
 - **修复空会话误收续接提示、丢用户文字/附件与旧媒体回流（`lib/server.js` + `lib/bridge-turn.js` + `lib/context.js`）**：

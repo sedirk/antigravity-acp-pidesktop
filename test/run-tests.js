@@ -3153,7 +3153,7 @@ async function main() {
   });
 
   await suite('0.24.0 适配：manifest、display_name、Bash 10s 契约与 contextCards（单环无闪烁）', async () => {
-    assert.strictEqual(manifest.version, '2.6.4');
+    assert.strictEqual(manifest.version, '2.6.5');
     assert.strictEqual(manifest.engines && manifest.engines.piDesktop, '>=0.24.0');
     assert.ok(manifest.permissions.includes('ui.contextCards'));
     assert.ok(!manifest.permissions.includes('renderer.extension'), 'v2.5.2 不再挂载输入框第二圆环，不应申请 renderer.extension 权限');

@@ -1873,6 +1873,71 @@ test('v2.6.4 extractHostRuntimeReminders ignores historical recovery tags and la
   assert.deepEqual(lastUserDocs(compactedWithNewUser), [newDoc], 'new user docs after compaction must be preserved');
 });
 
+test('session-store persists interrupted, seenFullHistory, and turnDeliveredOutput across reloads and clears them on invalidation', () => {
+  const { createSessionStore } = require('../lib/session-store.js');
+  const dir = fs.mkdtempSync(path.join(process.env.PI_SCRATCH_DIR || os.tmpdir(), 'session-store-flags-'));
+  const file = path.join(dir, 'sessions.json');
+  try {
+    const store1 = createSessionStore({ file });
+    store1.set('k-branch', {
+      sessionId: 'sid-1',
+      model: 'gemini-4-neon',
+      bridgeUrl: 'http://127.0.0.1:9999/mcp?k=k-branch',
+      userHistory: ['u1', 'u2'],
+      dispatchedTurnSig: '2:u1,u2',
+      interrupted: true,
+      seenFullHistory: true,
+      turnDeliveredOutput: true,
+    });
+    // Partial same-SID update must preserve the new boolean flags
+    store1.set('k-branch', {
+      sessionId: 'sid-1',
+      model: 'gemini-4-neon',
+      touched: Date.now(),
+    });
+    store1.flush();
+
+    const store2 = createSessionStore({ file });
+    store2.load();
+    const loaded = store2.get('k-branch');
+    assert.ok(loaded, 'reloaded record must exist');
+    assert.equal(loaded.interrupted, true, 'interrupted must persist across reload');
+    assert.equal(loaded.seenFullHistory, true, 'seenFullHistory must persist across reload');
+    assert.equal(loaded.turnDeliveredOutput, true, 'turnDeliveredOutput must persist across reload');
+    assert.deepEqual(loaded.userHistory, ['u1', 'u2'], 'userHistory must persist across reload');
+
+    // Explicit false override must clear flags
+    store2.set('k-branch', {
+      sessionId: 'sid-1',
+      interrupted: false,
+      turnDeliveredOutput: false,
+    });
+    const updated = store2.get('k-branch');
+    assert.equal(Boolean(updated.interrupted), false, 'explicit interrupted:false must clear flag');
+    assert.equal(Boolean(updated.turnDeliveredOutput), false, 'explicit turnDeliveredOutput:false must clear flag');
+    assert.equal(updated.seenFullHistory, true, 'unspecified seenFullHistory must remain preserved on same SID');
+
+    // Invalidating the footprint must clear live turn flags
+    store2.set('k-branch', {
+      sessionId: 'sid-1',
+      invalidated: true,
+      interrupted: true,
+      seenFullHistory: true,
+      turnDeliveredOutput: true,
+    });
+    store2.flush();
+    const store3 = createSessionStore({ file });
+    store3.load();
+    const inv = store3.get('k-branch');
+    assert.equal(inv.invalidated, true);
+    assert.equal(Boolean(inv.interrupted), false, 'invalidated record must clear interrupted');
+    assert.equal(Boolean(inv.seenFullHistory), false, 'invalidated record must clear seenFullHistory');
+    assert.equal(Boolean(inv.turnDeliveredOutput), false, 'invalidated record must clear turnDeliveredOutput');
+  } finally {
+    try { fs.rmSync(dir, { recursive: true, force: true }); } catch { /* ignore */ }
+  }
+});
+
 (async () => {
   let passed = 0;
   for (const { name, fn } of tests) {

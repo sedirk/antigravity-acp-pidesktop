@@ -5796,6 +5796,532 @@ async function main() {
       }
     });
 
+    await check('interrupt-and-restart, history rewind, regenerate, and cross-restart reset never leak prior session state while preserving zero-output dedup retry', async () => {
+      const allocPort = async () => {
+        const s = net.createServer();
+        await new Promise((r) => s.listen(0, '127.0.0.1', r));
+        const pt = s.address().port;
+        await new Promise((r) => s.close(r));
+        return pt;
+      };
+      const mcpCallTool = async (url, name, args) => {
+        const r = await fetch(url, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ jsonrpc: '2.0', id: Math.floor(Math.random() * 1e6), method: 'tools/call', params: { name, arguments: args } }),
+        });
+        return r.text();
+      };
+      const TINY_PNG = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=';
+      const dir = fs.mkdtempSync(path.join(process.env.PI_SCRATCH_DIR || os.tmpdir(), 'gateway-branch-reset-'));
+      const tools = [{ type: 'function', name: 'Read', parameters: { type: 'object', properties: { path: { type: 'string' } } } }];
+      const sysPrompt = 'SYSTEM_BASE_PI_DESKTOP';
+
+      let sidSeq = 0;
+      const newSids = [];
+      const loadSids = [];
+      const closedSids = [];
+      const cancelledSids = [];
+      const promptLog = [];
+      const pendingCancel = new Map();
+      let acpRef;
+
+      const makeAcpMock = () => {
+        const mock = {
+          policyBySession: new Map(),
+          start: async () => {},
+          discover: async () => {},
+          cwdFor: async () => dir,
+          resolveModel: (m) => m,
+          status: () => ({ running: true, ready: true }),
+          notify: (method, params) => {
+            if (method === 'session/cancel' && params?.sessionId) {
+              cancelledSids.push(params.sessionId);
+              const fn = pendingCancel.get(params.sessionId);
+              if (fn) {
+                pendingCancel.delete(params.sessionId);
+                fn();
+              }
+            }
+          },
+          request: async (method, params) => {
+            if (method === 'session/new') {
+              const sid = `br-sid-${++sidSeq}`;
+              newSids.push({ sid, mcpUrl: params?.mcpServers?.[0]?.url || '' });
+              return { sessionId: sid, models: { currentModelId: 'gemini-4-neon', availableModels: [] } };
+            }
+            if (method === 'session/load') {
+              loadSids.push({ sid: params.sessionId, mcpUrl: params?.mcpServers?.[0]?.url || '' });
+              return { models: { currentModelId: 'gemini-4-neon', availableModels: [] } };
+            }
+            if (method === 'session/close') {
+              closedSids.push(params.sessionId);
+              return {};
+            }
+            if (method === 'session/prompt') {
+              const blocks = Array.isArray(params.prompt) ? params.prompt : [];
+              const text = blocks.filter((b) => b && b.type === 'text').map((b) => String(b.text || '')).join('\n');
+              const images = blocks.filter((b) => b && b.type === 'image').length;
+              promptLog.push({ sid: params.sessionId, text, images });
+              const sessionMeta = newSids.find((x) => x.sid === params.sessionId);
+              const mcpUrl = sessionMeta?.mcpUrl || '';
+
+              // Case 1A: Bridged tool call + text chunk then stall until client aborts (Stop)
+              if (text.includes('CASE_1A_RESTART') && promptLog.filter((x) => x.text.includes('CASE_1A_RESTART')).length === 1) {
+                const toolRes = await mcpCallTool(mcpUrl, 'Read', { path: 'old-before-restart.txt' });
+                assert.ok(toolRes.includes('OLD_TOOL_CONTENT'), 'refill must reach parked MCP call');
+                mock.onNotification({
+                  method: 'session/update',
+                  params: { sessionId: params.sessionId, update: { sessionUpdate: 'agent_message_chunk', content: { text: 'PARTIAL_BEFORE_STOP' } } },
+                });
+                await new Promise((r) => { pendingCancel.set(params.sessionId, r); });
+                return { stopReason: 'cancelled' };
+              }
+
+              // Case 1B: Park tool call and wait for cancel (user clicks Stop during local tool execution)
+              if (text.includes('CASE_1B_PARKED_RESTART') && promptLog.filter((x) => x.text.includes('CASE_1B_PARKED_RESTART')).length === 1) {
+                const callPromise = mcpCallTool(mcpUrl, 'Read', { path: 'parked-file.txt' }).catch(() => 'ERR');
+                await new Promise((r) => { pendingCancel.set(params.sessionId, r); });
+                await callPromise;
+                return { stopReason: 'cancelled' };
+              }
+
+              // Case 2B: Turn 2 thinking-only before abort, then user rewinds to Turn 1
+              if (text.includes('CASE_2B_TURN2_THINK_ABORT')) {
+                mock.onNotification({
+                  method: 'session/update',
+                  params: { sessionId: params.sessionId, update: { sessionUpdate: 'agent_thought_chunk', content: { type: 'text', text: 'thinking on turn 2' } } },
+                });
+                await new Promise((r) => { pendingCancel.set(params.sessionId, r); });
+                return { stopReason: 'cancelled' };
+              }
+
+              // Case 4: Zero-output thinking-only abort -> host exact retry must STILL deduplicate
+              if (text.includes('CASE_4_LEGIT_DEDUP') && promptLog.filter((x) => x.sid === params.sessionId).length === 1) {
+                mock.onNotification({
+                  method: 'session/update',
+                  params: { sessionId: params.sessionId, update: { sessionUpdate: 'agent_thought_chunk', content: { type: 'text', text: 'analyzing image' } } },
+                });
+                await new Promise((r) => { pendingCancel.set(params.sessionId, r); });
+                return { stopReason: 'cancelled' };
+              }
+
+              mock.onNotification({
+                method: 'session/update',
+                params: { sessionId: params.sessionId, update: { sessionUpdate: 'agent_message_chunk', content: { text: `REPLY_${params.sessionId}` } } },
+              });
+              return { stopReason: 'end_turn' };
+            }
+            return {};
+          },
+        };
+        return mock;
+      };
+
+      const p1 = await allocPort();
+      acpRef = makeAcpMock();
+      const cfg1 = { ...config, rateLimitMaxRetries: 0, source: path.join(dir, 'config.json') };
+      const gw1 = createGateway({ acp: acpRef, limiter: { run: (f) => f(), stats: () => ({}) }, getConfig: () => cfg1, log: () => {} });
+      await gw1.listen([p1]);
+      const postResp = (portNum, body, signal) => fetch(`http://127.0.0.1:${portNum}/v1/responses`, {
+        method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body), signal,
+      });
+      const postChat = (portNum, body) => fetch(`http://127.0.0.1:${portNum}/v1/chat/completions`, {
+        method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body),
+      });
+
+      try {
+        // 1A) Bridged turn outputs tool call + partial text, user aborts (Stop), then restarts with identical prompt + same prompt_cache_key
+        const req1AInit = {
+          model: 'gemini-4-neon', stream: true, prompt_cache_key: 'conv-1a', instructions: sysPrompt, tools,
+          input: [{ role: 'user', content: 'CASE_1A_RESTART 请检查旧文件' }],
+        };
+        const sse1ATool = await (await postResp(p1, req1AInit)).text();
+        const callId1A = /"call_id":"(call_[^"]+)"/.exec(sse1ATool)?.[1];
+        assert.ok(callId1A, '1A turn 1 must emit bridged tool call');
+        const sid1A = promptLog[promptLog.length - 1].sid;
+
+        const ac1A = new AbortController();
+        const refill1APromise = postResp(p1, {
+          model: 'gemini-4-neon', stream: true, prompt_cache_key: 'conv-1a', instructions: sysPrompt, tools,
+          input: [
+            { role: 'user', content: 'CASE_1A_RESTART 请检查旧文件' },
+            { type: 'function_call', call_id: callId1A, name: 'Read', arguments: '{"path":"old-before-restart.txt"}' },
+            { type: 'function_call_output', call_id: callId1A, output: 'OLD_TOOL_CONTENT' },
+          ],
+        }, ac1A.signal).then((r) => r.text()).catch(() => '');
+        await new Promise((r) => setTimeout(r, 80));
+        ac1A.abort();
+        await refill1APromise;
+        await new Promise((r) => setTimeout(r, 80));
+
+        // User restarts the conversation from scratch with exact same opening prompt & prompt_cache_key
+        const sse1ARestart = await (await postResp(p1, req1AInit)).text();
+        const last1A = promptLog[promptLog.length - 1];
+        assert.notEqual(last1A.sid, sid1A, '1A: interrupt + restart after delivered output must create a brand-new ACP session');
+        assert.ok(closedSids.includes(sid1A), '1A: old interrupted session must be closed');
+        assert.ok(last1A.text.includes('CASE_1A_RESTART 请检查旧文件'), '1A: restarted session must receive full opening user prompt');
+        assert.ok(!last1A.text.includes('请继续完成上一条请求'), '1A: restart must never degrade to RETRY_CONTINUE_PROMPT');
+        assert.ok(!last1A.text.includes('OLD_TOOL_CONTENT'), '1A: restarted session must not inherit old tool output');
+        assert.ok(sse1ARestart.includes(`REPLY_${last1A.sid}`), '1A: restarted turn must complete from new session');
+
+        // 1B) Interrupt while bridged tool is STILL parked (no HTTP close on Turn 1), then restart with identical opening prompt
+        const req1B = {
+          model: 'gemini-4-neon', stream: true, prompt_cache_key: 'conv-1b', instructions: sysPrompt, tools,
+          input: [{ role: 'user', content: 'CASE_1B_PARKED_RESTART 启动任务' }],
+        };
+        const sse1BParked = await (await postResp(p1, req1B)).text();
+        assert.ok(sse1BParked.includes('"call_id":"call_'), '1B: first run parks tool call');
+        const sid1B = promptLog[promptLog.length - 1].sid;
+
+        const sse1BRestart = await (await postResp(p1, req1B)).text();
+        const last1B = promptLog[promptLog.length - 1];
+        assert.notEqual(last1B.sid, sid1B, '1B: restart while tool was parked must close old session and create new one');
+        assert.ok(closedSids.includes(sid1B), '1B: old parked session must be closed');
+        assert.ok(last1B.text.includes('CASE_1B_PARKED_RESTART 启动任务') && !last1B.text.includes('请继续完成上一条请求'));
+        assert.ok(sse1BRestart.includes(`REPLY_${last1B.sid}`));
+
+        // 1C) Completed single turn regenerated / reopened with identical opening prompt:
+        // (i) with prompt_cache_key + system prompt, and (ii) without prompt_cache_key & without system prompt (hash-collision guard)
+        const req1Ci = {
+          model: 'gemini-4-neon', stream: false, prompt_cache_key: 'conv-1c-sys', instructions: sysPrompt,
+          input: [{ role: 'user', content: 'CASE_1C_REGEN_SYS' }],
+        };
+        assert.equal((await postResp(p1, req1Ci)).status, 200);
+        const sid1Ci = promptLog[promptLog.length - 1].sid;
+        assert.equal((await postResp(p1, req1Ci)).status, 200);
+        const last1Ci = promptLog[promptLog.length - 1];
+        assert.notEqual(last1Ci.sid, sid1Ci, '1C-i: regenerate/restart with same prompt_cache_key + system must create fresh session');
+        assert.ok(closedSids.includes(sid1Ci));
+        assert.ok(last1Ci.text.includes('CASE_1C_REGEN_SYS') && !last1Ci.text.includes('请继续完成上一条请求'));
+
+        const req1Cii = { model: 'gemini-4-neon', stream: false, messages: [{ role: 'user', content: 'CASE_1C_NO_KEY_COLLISION' }] };
+        assert.equal((await postChat(p1, req1Cii)).status, 200);
+        const sid1Cii = promptLog[promptLog.length - 1].sid;
+        assert.equal((await postChat(p1, req1Cii)).status, 200);
+        const last1Cii = promptLog[promptLog.length - 1];
+        assert.notEqual(last1Cii.sid, sid1Cii, '1C-ii: fresh chat without prompt_cache_key sharing identical opening prompt must not reuse old session');
+        assert.ok(closedSids.includes(sid1Cii));
+
+        // 2A) Multi-turn rewind (userHistory shrinks from length 2 -> length 1 with matching prefix)
+        assert.equal((await postResp(p1, {
+          model: 'gemini-4-neon', stream: false, prompt_cache_key: 'conv-2a', instructions: sysPrompt,
+          input: [{ role: 'user', content: 'CASE_2A_U1' }],
+        })).status, 200);
+        const sid2A = promptLog[promptLog.length - 1].sid;
+        assert.equal((await postResp(p1, {
+          model: 'gemini-4-neon', stream: false, prompt_cache_key: 'conv-2a', instructions: sysPrompt,
+          input: [
+            { role: 'user', content: 'CASE_2A_U1' },
+            { role: 'assistant', content: 'A1' },
+            { role: 'user', content: 'CASE_2A_U2' },
+          ],
+        })).status, 200);
+        assert.equal(promptLog[promptLog.length - 1].sid, sid2A, '2A: normal turn 2 must resume same session');
+        assert.ok(!promptLog[promptLog.length - 1].text.includes('CASE_2A_U1'), '2A: normal turn 2 must send delta only');
+
+        // Rewind back to Turn 1
+        assert.equal((await postResp(p1, {
+          model: 'gemini-4-neon', stream: false, prompt_cache_key: 'conv-2a', instructions: sysPrompt,
+          input: [{ role: 'user', content: 'CASE_2A_U1' }],
+        })).status, 200);
+        const rewind2A = promptLog[promptLog.length - 1];
+        assert.notEqual(rewind2A.sid, sid2A, '2A: rewind to shorter userHistory must reset and create a fresh session');
+        assert.ok(closedSids.includes(sid2A));
+        assert.ok(rewind2A.text.includes('CASE_2A_U1') && !rewind2A.text.includes('CASE_2A_U2'));
+
+        // 2B) Multi-turn interrupted during Turn 2 thinking-only, then rewind to Turn 1
+        assert.equal((await postResp(p1, {
+          model: 'gemini-4-neon', stream: false, prompt_cache_key: 'conv-2b', instructions: sysPrompt,
+          input: [{ role: 'user', content: 'CASE_2B_U1' }],
+        })).status, 200);
+        const sid2B = promptLog[promptLog.length - 1].sid;
+        const ac2B = new AbortController();
+        const p2B = postResp(p1, {
+          model: 'gemini-4-neon', stream: true, prompt_cache_key: 'conv-2b', instructions: sysPrompt,
+          input: [
+            { role: 'user', content: 'CASE_2B_U1' },
+            { role: 'assistant', content: 'A1' },
+            { role: 'user', content: 'CASE_2B_TURN2_THINK_ABORT' },
+          ],
+        }, ac2B.signal).then((r) => r.text()).catch(() => '');
+        await new Promise((r) => setTimeout(r, 80));
+        ac2B.abort();
+        await p2B;
+        await new Promise((r) => setTimeout(r, 80));
+
+        assert.equal((await postResp(p1, {
+          model: 'gemini-4-neon', stream: false, prompt_cache_key: 'conv-2b', instructions: sysPrompt,
+          input: [{ role: 'user', content: 'CASE_2B_U1' }],
+        })).status, 200);
+        const rewind2B = promptLog[promptLog.length - 1];
+        assert.notEqual(rewind2B.sid, sid2B, '2B: rewind after Turn 2 thinking-only abort must create a fresh session');
+        assert.ok(closedSids.includes(sid2B));
+
+        // 4) Cross-check: zero-output thinking-only abort + exact host retry MUST STILL deduplicate on same session
+        const req4 = {
+          model: 'gemini-4-neon', stream: true, prompt_cache_key: 'conv-4-dedup', instructions: sysPrompt,
+          input: [{ role: 'user', content: [{ type: 'input_text', text: 'CASE_4_LEGIT_DEDUP ' + 'Z'.repeat(200) }, { type: 'input_image', image_url: TINY_PNG }] }],
+        };
+        const ac4 = new AbortController();
+        const p4 = postResp(p1, req4, ac4.signal).then((r) => r.text()).catch(() => '');
+        await new Promise((r) => setTimeout(r, 80));
+        ac4.abort();
+        await p4;
+        await new Promise((r) => setTimeout(r, 80));
+        const sid4 = promptLog[promptLog.length - 1].sid;
+        const sse4Retry = await (await postResp(p1, req4)).text();
+        const retry4 = promptLog[promptLog.length - 1];
+        assert.equal(retry4.sid, sid4, '4: legitimate zero-output thinking abort retry must reuse session');
+        assert.equal(retry4.images, 0, '4: deduplicatedRetry must strip duplicate image');
+        assert.ok(!retry4.text.includes('ZZZZ'), '4: deduplicatedRetry must not resend 200-char body');
+        assert.ok(sse4Retry.includes(`REPLY_${sid4}`));
+
+        // Seed a 2-turn completed conversation for 2C cross-restart check before closing gw1
+        assert.equal((await postResp(p1, {
+          model: 'gemini-4-neon', stream: false, prompt_cache_key: 'conv-2c-restart', instructions: sysPrompt,
+          input: [{ role: 'user', content: 'CASE_2C_U1' }],
+        })).status, 200);
+        const sid2C = promptLog[promptLog.length - 1].sid;
+        assert.equal((await postResp(p1, {
+          model: 'gemini-4-neon', stream: false, prompt_cache_key: 'conv-2c-restart', instructions: sysPrompt,
+          input: [
+            { role: 'user', content: 'CASE_2C_U1' },
+            { role: 'assistant', content: 'A1' },
+            { role: 'user', content: 'CASE_2C_U2' },
+          ],
+        })).status, 200);
+        assert.equal(promptLog[promptLog.length - 1].sid, sid2C);
+        gw1.close();
+
+        // 2C) After gateway restart (reloaded from sessionStore), rewind to Turn 1 must skip session/load and create fresh session
+        const p2 = await allocPort();
+        const acp2 = makeAcpMock();
+        const gw2 = createGateway({ acp: acp2, limiter: { run: (f) => f(), stats: () => ({}) }, getConfig: () => cfg1, log: () => {} });
+        await gw2.listen([p2]);
+        try {
+          const loadsBefore = loadSids.length;
+          assert.equal((await postResp(p2, {
+            model: 'gemini-4-neon', stream: false, prompt_cache_key: 'conv-2c-restart', instructions: sysPrompt,
+            input: [{ role: 'user', content: 'CASE_2C_U1' }],
+          })).status, 200);
+          const afterRestartRewind = promptLog[promptLog.length - 1];
+          assert.equal(loadSids.length, loadsBefore, '2C: rewind after gateway restart must NOT call session/load on stale sid');
+          assert.notEqual(afterRestartRewind.sid, sid2C, '2C: rewind after gateway restart must create a brand-new session');
+          assert.ok(afterRestartRewind.text.includes('CASE_2C_U1') && !afterRestartRewind.text.includes('CASE_2C_U2'));
+        } finally {
+          gw2.close();
+        }
+      } finally {
+        gw1.close();
+        try { fs.rmSync(dir, { recursive: true, force: true }); } catch { /* ignore */ }
+      }
+    });
+
+    await check('runtime exit/restart clearAllBridges and loopback self-healing preserve MCP tools/list and active bridge tools/call parking', async () => {
+      const allocPort = async () => {
+        const s = net.createServer();
+        await new Promise((r) => s.listen(0, '127.0.0.1', r));
+        const pt = s.address().port;
+        await new Promise((r) => s.close(r));
+        return pt;
+      };
+      const mcpListTools = async (url) => {
+        const r = await fetch(url, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/list', params: {} }),
+        });
+        const j = await r.json();
+        return (j && j.result && Array.isArray(j.result.tools)) ? j.result.tools : [];
+      };
+      const mcpCallTool = async (url, name, args) => {
+        const r = await fetch(url, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name, arguments: args } }),
+        });
+        return r.text();
+      };
+
+      const dir = fs.mkdtempSync(path.join(process.env.PI_SCRATCH_DIR || os.tmpdir(), 'gateway-bridge-restart-'));
+      const tools = [
+        { type: 'function', name: 'Read', description: 'Read file', parameters: { type: 'object', properties: { path: { type: 'string' } } } },
+        { type: 'function', name: 'Bash', description: 'Run cmd', parameters: { type: 'object', properties: { command: { type: 'string' } } } },
+      ];
+      let sidSeq = 0;
+      let running = true;
+      let driftOnce = false;
+      let loopbackFailOnce = true;
+      const observedToolsOnLoad = [];
+      let capturedBridgeUrl = '';
+      let restartCount = 0;
+
+      const acpMock = {
+        policyBySession: new Map(),
+        start: async () => { running = true; },
+        discover: async () => {},
+        cwdFor: async () => dir,
+        resolveModel: (m) => m,
+        status: () => ({ running, ready: running }),
+        proxyDrift: () => {
+          if (driftOnce) {
+            driftOnce = false;
+            return 'http://127.0.0.1:7890';
+          }
+          return '';
+        },
+        restart: async () => {
+          restartCount += 1;
+          running = false;
+          if (typeof acpMock.onExit === 'function') acpMock.onExit();
+          return { stopped: true };
+        },
+        notify: () => {},
+        request: async (method, params) => {
+          if (method === 'session/new') {
+            const sid = `br-heal-${++sidSeq}`;
+            capturedBridgeUrl = params?.mcpServers?.[0]?.url || capturedBridgeUrl;
+            if (capturedBridgeUrl) {
+              const list = await mcpListTools(capturedBridgeUrl);
+              observedToolsOnLoad.push({ phase: 'new', sid, names: list.map((t) => t.name) });
+            }
+            return { sessionId: sid, models: { currentModelId: 'gemini-4-neon', availableModels: [] } };
+          }
+          if (method === 'session/load') {
+            const url = params?.mcpServers?.[0]?.url || '';
+            assert.ok(url, 'session/load must carry pi-bridge MCP url');
+            const list = await mcpListTools(url);
+            observedToolsOnLoad.push({ phase: 'load', sid: params.sessionId, names: list.map((t) => t.name) });
+            return { models: { currentModelId: 'gemini-4-neon', availableModels: [] } };
+          }
+          if (method === 'session/prompt') {
+            const text = (params.prompt || []).map((b) => b.text || '').join('\n');
+            if (text.includes('TURN2_AFTER_DRIFT_RESTART')) {
+              const callSse = await mcpCallTool(capturedBridgeUrl, 'Read', { path: 'after-restart.txt' });
+              assert.ok(callSse.includes('AFTER_RESTART_FILE_OK'), 'tools/call after proxy-drift restart must park and receive host refill');
+              acpMock.onNotification({
+                method: 'session/update',
+                params: { sessionId: params.sessionId, update: { sessionUpdate: 'agent_message_chunk', content: { text: 'TURN2_HEALED_OK' } } },
+              });
+              return { stopReason: 'end_turn' };
+            }
+            if (text.includes('LOOPBACK_SELF_HEAL_TURN')) {
+              if (loopbackFailOnce) {
+                loopbackFailOnce = false;
+                throw new Error('Post "http://127.0.0.1:54321/api": dial tcp 127.0.0.1:54321: connectex: No connection could be made');
+              }
+              const callSse = await mcpCallTool(capturedBridgeUrl, 'Bash', { command: 'echo ok' });
+              assert.ok(callSse.includes('LOOPBACK_BASH_RESULT'), 'tools/call after loopback self-healing restart must park and receive host refill');
+              acpMock.onNotification({
+                method: 'session/update',
+                params: { sessionId: params.sessionId, update: { sessionUpdate: 'agent_message_chunk', content: { text: 'LOOPBACK_HEALED_OK' } } },
+              });
+              return { stopReason: 'end_turn' };
+            }
+            acpMock.onNotification({
+              method: 'session/update',
+              params: { sessionId: params.sessionId, update: { sessionUpdate: 'agent_message_chunk', content: { text: 'TURN1_OK' } } },
+            });
+            return { stopReason: 'end_turn' };
+          }
+          return {};
+        },
+      };
+
+      const portNum = await allocPort();
+      const cfg = { ...config, rateLimitMaxRetries: 0, source: path.join(dir, 'config.json') };
+      const gw = createGateway({ acp: acpMock, limiter: { run: (f) => f(), stats: () => ({}) }, getConfig: () => cfg, log: () => {} });
+      await gw.listen([portNum]);
+      const postResp = (body) => fetch(`http://127.0.0.1:${portNum}/v1/responses`, {
+        method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body),
+      });
+
+      try {
+        // 3A-1: Turn 1 establishes bridged session and caches tools
+        const sse1 = await (await postResp({
+          model: 'gemini-4-neon', stream: true, prompt_cache_key: 'bridge-heal-conv', instructions: 'SYS_BRIDGE_HEAL', tools,
+          input: [{ role: 'user', content: 'TURN1_INIT' }],
+        })).text();
+        assert.ok(sse1.includes('TURN1_OK'));
+        assert.ok(capturedBridgeUrl, 'bridge MCP url must be captured');
+
+        // 3A-2: Runtime exits -> clearAllBridges() empties live bridges Map; immediate MCP tools/list probe MUST still return all projected tools
+        running = false;
+        acpMock.onExit();
+        const toolsDuringEmptyBridges = await mcpListTools(capturedBridgeUrl);
+        assert.deepEqual(
+          toolsDuringEmptyBridges.map((t) => t.name).sort(),
+          ['Bash', 'Read'],
+          'MCP tools/list must still return cached projected tools even after clearAllBridges()',
+        );
+
+        // 3A-3: Turn 2 triggers ensureRuntime() -> acp.start() -> next ensureRuntime() inside sessionFor triggers proxyDrift -> acp.restart() -> clearAllBridges() AGAIN!
+        driftOnce = true;
+        const sse2Park = await (await postResp({
+          model: 'gemini-4-neon', stream: true, prompt_cache_key: 'bridge-heal-conv', instructions: 'SYS_BRIDGE_HEAL', tools,
+          input: [
+            { role: 'user', content: 'TURN1_INIT' },
+            { role: 'assistant', content: 'TURN1_OK' },
+            { role: 'user', content: 'TURN2_AFTER_DRIFT_RESTART' },
+          ],
+        })).text();
+        const callId2 = /"call_id":"(call_[^"]+)"/.exec(sse2Park)?.[1];
+        assert.ok(callId2, 'Turn 2 after drift restart must park bridged Read tool call');
+        assert.ok(restartCount >= 1, 'proxyDrift must have triggered acp.restart()');
+        const loadObs2 = observedToolsOnLoad.filter((x) => x.phase === 'load');
+        assert.ok(loadObs2.length >= 1, 'session/load must have probed MCP tools/list');
+        assert.deepEqual(loadObs2[loadObs2.length - 1].names.sort(), ['Bash', 'Read'], 'session/load MCP tools/list must never return 0 tools after clearAllBridges');
+
+        const sse2Done = await (await postResp({
+          model: 'gemini-4-neon', stream: true, prompt_cache_key: 'bridge-heal-conv', instructions: 'SYS_BRIDGE_HEAL', tools,
+          input: [
+            { role: 'user', content: 'TURN1_INIT' },
+            { role: 'assistant', content: 'TURN1_OK' },
+            { role: 'user', content: 'TURN2_AFTER_DRIFT_RESTART' },
+            { type: 'function_call', call_id: callId2, name: 'Read', arguments: '{"path":"after-restart.txt"}' },
+            { type: 'function_call_output', call_id: callId2, output: 'AFTER_RESTART_FILE_OK' },
+          ],
+        })).text();
+        assert.ok(sse2Done.includes('TURN2_HEALED_OK'), 'Turn 2 must finish cleanly after tool refill');
+
+        // 3B: Mid-prompt loopback 127.0.0.1 connectex self-healing restart + session/load preserves MCP tools/list and bridge tools/call parking
+        const loadCountBefore3B = observedToolsOnLoad.filter((x) => x.phase === 'load').length;
+        const sse3BPark = await (await postResp({
+          model: 'gemini-4-neon', stream: true, prompt_cache_key: 'bridge-heal-conv', instructions: 'SYS_BRIDGE_HEAL', tools,
+          input: [
+            { role: 'user', content: 'TURN1_INIT' },
+            { role: 'assistant', content: 'TURN1_OK' },
+            { role: 'user', content: 'TURN2_AFTER_DRIFT_RESTART' },
+            { role: 'assistant', content: 'TURN2_HEALED_OK' },
+            { role: 'user', content: 'LOOPBACK_SELF_HEAL_TURN' },
+          ],
+        })).text();
+        const callId3B = /"call_id":"(call_[^"]+)"/.exec(sse3BPark)?.[1];
+        assert.ok(callId3B, 'Loopback self-healed turn must still park bridged Bash tool call');
+        const loadObs3B = observedToolsOnLoad.filter((x) => x.phase === 'load');
+        assert.ok(loadObs3B.length > loadCountBefore3B, 'Loopback self-healing must reload session via session/load');
+        assert.deepEqual(loadObs3B[loadObs3B.length - 1].names.sort(), ['Bash', 'Read'], 'Loopback self-healing session/load MCP tools/list must preserve all tools');
+
+        const sse3BDone = await (await postResp({
+          model: 'gemini-4-neon', stream: true, prompt_cache_key: 'bridge-heal-conv', instructions: 'SYS_BRIDGE_HEAL', tools,
+          input: [
+            { role: 'user', content: 'TURN1_INIT' },
+            { role: 'assistant', content: 'TURN1_OK' },
+            { role: 'user', content: 'TURN2_AFTER_DRIFT_RESTART' },
+            { role: 'assistant', content: 'TURN2_HEALED_OK' },
+            { role: 'user', content: 'LOOPBACK_SELF_HEAL_TURN' },
+            { type: 'function_call', call_id: callId3B, name: 'Bash', arguments: '{"command":"echo ok"}' },
+            { type: 'function_call_output', call_id: callId3B, output: 'LOOPBACK_BASH_RESULT' },
+          ],
+        })).text();
+        assert.ok(sse3BDone.includes('LOOPBACK_HEALED_OK'), 'Loopback self-healed turn must complete cleanly after tool refill');
+      } finally {
+        gw.close();
+        try { fs.rmSync(dir, { recursive: true, force: true }); } catch { /* ignore */ }
+      }
+    });
+
     console.log(`${passed}/${passed} behavioral tests passed`);
   } finally { gateway.close(); }
 }

@@ -18,6 +18,8 @@
 
 ---
 
+**2.6.5（打断重开/回滚状态隔离与运行时重启工具桥恢复）：** 统一 `detectBranchRevision` 判定并持久化 `interrupted` / `seenFullHistory` / `turnDeliveredOutput`，彻底修复打断并重开对话、历史回滚截断、分支修改与重新生成时仍残留旧会话状态或无 `prompt_cache_key` 哈希碰撞的问题（同时完整保留零输出/仅思考中断去重与正常多轮增量）；引入独立于 `clearAllBridges` 的 `bridgeToolsByKey` 缓存与受守卫保护的 bridge 重挂机制，修复运行时退出/重启或回环自愈后 MCP `tools/list` 返回 0 工具及 `tools/call` 找不到活跃 bridge 的竞态。已有 `agy.exe 1.5.32` 的用户直接更新插件即可，无需重新下载运行时或重新登录。
+
 **2.6.4（空会话续推、丢字/附件与旧图回流修复）：** 延迟提交新会话状态并在首轮零进展失败或取消（含 429 冷却断连、空闲超时取消）时全路径清理空会话，根治下一轮误收 `请继续完成上一条请求...` 导致上下文丢失；修复 429 / 安全过滤重试丢原文与 `text/plain` 文本附件、历史 `<no_output_recovery>` 标签污染后续新提问、`previous_response_id` 桥接增量拆分图文丢正文、压缩/分支摘要前旧图片与文档回流，以及非桥接同会话并发排队复用已关闭 SID 或重复灌图的问题。已有 `agy.exe 1.5.32` 的用户直接更新插件即可，无需重新下载运行时或重新登录。
 
 **2.6.3（压缩后原生圆环保活）：** 解除压缩跨代携带（`hasInjectedCarryover`）对终态标准 `usage` 的阻断，使压缩续聊后的单腿纯文本（`measured`）与多工具链终态（`watermark_terminal`）都能持续刷新 PI-Desktop 底部原生上下文圆环，不再出现压缩后圆环冻结或消失；继续保持压缩总结旁路、取消、多拍折叠水位、流式中间帧与工具挂起腿的 `unavailable` 隔离。已有 `agy.exe 1.5.32` 的用户直接更新插件即可，无需重新下载运行时或重新登录。
@@ -111,7 +113,7 @@ flowchart TD
 
 ### 1. 安装插件
 
-1. 前往 [Releases 发布页面](https://github.com/sedirk/antigravity-acp-pidesktop/releases) 下载最新版本的 `.piplug` 安装包（如 `local.antigravity-acp-2.6.4.piplug`）。
+1. 前往 [Releases 发布页面](https://github.com/sedirk/antigravity-acp-pidesktop/releases) 下载最新版本的 `.piplug` 安装包（如 `local.antigravity-acp-2.6.5.piplug`）。
 2. 在 **PI-Desktop** 中打开 **设置** → **插件**。
 3. 点击右上角 **从本地安装**，选择刚下载的 `.piplug` 文件。
 4. 安装完成后，插件后台将自动初始化并在默认端口 `41910` 启动网关服务。
@@ -149,7 +151,7 @@ flowchart TD
 
 > [!NOTE]
 > **PI-Desktop `0.24.0+` 原生适配说明**：
-> - `v2.6.4` 要求 **PI-Desktop `>=0.24.0`**，不需要宿主补丁。沿用 `contextRequestId` 请求配对与 `getContextUsage().autoCompactAt` 自动压缩线（`#2451`）；`refreshContextCard` 仅在宿主提供时使用。
+> - `v2.6.5` 要求 **PI-Desktop `>=0.24.0`**，不需要宿主补丁。沿用 `contextRequestId` 请求配对与 `getContextUsage().autoCompactAt` 自动压缩线（`#2451`）；`refreshContextCard` 仅在宿主提供时使用。
 > - 输入框右下角仅保留 PI-Desktop 原生单圆环；启用 `ui.contextCards` 与 `agent.extension` 权限后，对话右上角的**原生会话上下文卡片**会自动按当前会话展示网关状态、PI 输入预算估算 / 自动压缩线与 ACP 上游实测水位，也可随时运行 `/acp-context` 查看。
 > - 扩展内保留的 `before_provider_request` 只读监听会自动向 `0.24.0` 前台缓存预热（`#2545`）标记不透明前缀钩子，防止有状态 ACP 会话在空闲时被误重放额外轮次。
 
