@@ -18,6 +18,8 @@
 
 ---
 
+**2.6.6（适配 PI-Desktop 0.25.1 异步后台投递契约）：** `summarizeToolSignatures` 改为按宿主实际下发的工具列表动态生成 `pi-bridge_Bash` 契约提醒——在已移除 `TaskWait` 的 PI-Desktop `0.25.1+` 环境下提示通过 `delivery=on_settle` 自动投递收口且严禁轮询 `BashList`/`BashOutput`，同时向下兼容仍暴露 `TaskWait` 的 `0.24.0`–`0.25.0` 宿主。已有 `agy.exe 1.5.32` 的用户直接更新插件即可，无需重新下载运行时或重新登录。
+
 **2.6.5（打断重开/回滚状态隔离与运行时重启工具桥恢复）：** 统一 `detectBranchRevision` 判定并持久化 `interrupted` / `seenFullHistory` / `turnDeliveredOutput`，彻底修复打断并重开对话、历史回滚截断、分支修改与重新生成时仍残留旧会话状态或无 `prompt_cache_key` 哈希碰撞的问题（同时完整保留零输出/仅思考中断去重与正常多轮增量）；引入独立于 `clearAllBridges` 的 `bridgeToolsByKey` 缓存与受守卫保护的 bridge 重挂机制，修复运行时退出/重启或回环自愈后 MCP `tools/list` 返回 0 工具及 `tools/call` 找不到活跃 bridge 的竞态。已有 `agy.exe 1.5.32` 的用户直接更新插件即可，无需重新下载运行时或重新登录。
 
 **2.6.4（空会话续推、丢字/附件与旧图回流修复）：** 延迟提交新会话状态并在首轮零进展失败或取消（含 429 冷却断连、空闲超时取消）时全路径清理空会话，根治下一轮误收 `请继续完成上一条请求...` 导致上下文丢失；修复 429 / 安全过滤重试丢原文与 `text/plain` 文本附件、历史 `<no_output_recovery>` 标签污染后续新提问、`previous_response_id` 桥接增量拆分图文丢正文、压缩/分支摘要前旧图片与文档回流，以及非桥接同会话并发排队复用已关闭 SID 或重复灌图的问题。已有 `agy.exe 1.5.32` 的用户直接更新插件即可，无需重新下载运行时或重新登录。

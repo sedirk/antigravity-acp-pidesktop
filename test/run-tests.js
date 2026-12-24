@@ -3153,7 +3153,7 @@ async function main() {
   });
 
   await suite('0.24.0 适配：manifest、display_name、Bash 10s 契约与 contextCards（单环无闪烁）', async () => {
-    assert.strictEqual(manifest.version, '2.6.5');
+    assert.strictEqual(manifest.version, '2.6.6');
     assert.strictEqual(manifest.engines && manifest.engines.piDesktop, '>=0.24.0');
     assert.ok(manifest.permissions.includes('ui.contextCards'));
     assert.ok(!manifest.permissions.includes('renderer.extension'), 'v2.5.2 不再挂载输入框第二圆环，不应申请 renderer.extension 权限');
@@ -3198,7 +3198,12 @@ async function main() {
     const sigText = bridgeLib.summarizeToolSignatures(bridgeLib.projectTools([
       { type: 'function', function: { name: 'Bash', parameters: { type: 'object', required: ['command'], properties: { command: { type: 'string' }, timeout: { type: 'number' } } } } },
     ]));
-    assert.ok(sigText.includes('超 10 秒可自动转后台') && sigText.includes('TaskWait'));
+    assert.ok(sigText.includes('超 10 秒可自动转后台') && sigText.includes('严禁轮询 BashList/BashOutput') && !sigText.includes('TaskWait'));
+    const sigLegacy = bridgeLib.summarizeToolSignatures(bridgeLib.projectTools([
+      { type: 'function', function: { name: 'Bash', parameters: { type: 'object', required: ['command'], properties: { command: { type: 'string' }, timeout: { type: 'number' } } } } },
+      { type: 'function', function: { name: 'TaskWait', parameters: { type: 'object', properties: { timeoutSeconds: { type: 'number' } } } } },
+    ]));
+    assert.ok(sigLegacy.includes('超 10 秒可自动转后台') && sigLegacy.includes('TaskWait'));
 
     const mainMod = require(path.join(root, 'main.js'));
     assert.strictEqual(typeof mainMod.onContextCardItems, 'function');

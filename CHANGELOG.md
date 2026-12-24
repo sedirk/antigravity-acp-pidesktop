@@ -1,5 +1,10 @@
 # 变更记录
 
+## 2.6.6
+
+- **适配 PI-Desktop `0.25.1+` 异步后台投递契约（`lib/bridge.js`）**：
+  - `summarizeToolSignatures` 根据宿主实际下发的工具列表动态生成 `pi-bridge_Bash` 契约提醒：当宿主未提供已移除的 `TaskWait` 工具（PI-Desktop `>=0.25.1`）时，改为提示“本地常规 Bash 超 10 秒可自动转后台返回 `backgroundTaskId`，`delivery=on_settle` 时先做独立工作或直接结束本轮等待宿主自动投递，严禁轮询 `BashList`/`BashOutput`”，避免误导模型寻找不存在的 `TaskWait`；当旧版宿主（`0.24.0`–`0.25.0`）仍暴露 `TaskWait` 时自动保留兼容提示。
+
 ## 2.6.5
 
 - **修复打断重开/历史回滚/重新生成残留旧会话状态与运行时重启后桥接工具丢失（`lib/server.js` + `lib/bridge-turn.js` + `lib/session-store.js`）**：
