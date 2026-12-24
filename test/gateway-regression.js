@@ -2199,6 +2199,7 @@ async function main() {
       const m1 = list1.find((x) => x.id === 'gemini-4-carbon');
       assert.ok(m1, '找到 gemini-4-carbon');
       assert.equal(m1.context_window, 200000, '必须正确返回上报的 200000 context_window');
+      assert.equal(m1.max_model_len, 200000, '必须同步返回上报的 200000 max_model_len');
 
       const rt2 = new AcpRuntime({ getConfig: () => ({ reportedContextWindow: 0, virtualModels: true }) });
       rt2.ingestModels([
@@ -2208,6 +2209,7 @@ async function main() {
       const list2 = await rt2.modelsForApi();
       const m2 = list2.find((x) => x.id === 'gemini-4-carbon');
       assert.equal(m2.context_window, 256000, '配置为 0 时默认通告 256000 context_window');
+      assert.equal(m2.max_model_len, 256000, '配置为 0 时默认同步通告 256000 max_model_len');
     });
 
     await check('MUTATION_RETRY_BUDGET_EXHAUSTED: parked tool error + user continuation coalesces without cancel and never deadlocks concurrency=1 compaction', async () => {

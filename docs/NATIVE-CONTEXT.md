@@ -20,4 +20,6 @@ ACP 的水位事件按会话发出，不含底层每次模型调用的独立 ID�
 
 **前台缓存预热免疫（0.24.0 PR `#2545`）：** 扩展保留只读的 `before_provider_request` 监听，向 `0.24.0` 宿主表明存在不透明前缀钩子，避免开启实验性前台缓存预热时宿主在空闲期向有状态 ACP 会话重放重复轮次。
 
+**0.25.2 默认适配（`engines.piDesktop` 仍为 `>=0.24.0`）：** `/v1/models` 在保留 `context_window` / `contextWindow` / `context_length` / `max_output_tokens` 的基础上补发 `max_model_len`（与 `context_window` 同源同值），对齐 PI-Desktop `0.25.2`（PR `#3063`）本地 OpenAI-compatible 引擎的动态窗口探测；自动压缩线仍只读宿主原生 `autoCompactAt`，自动跟随五预算解耦（PR `#3118`）；只读 `before_provider_request` 监听在扩展增量计费（PR `#3077`）下零增量开销且继续免疫前台缓存预热（PR `#2545`）；协作式 Steering（PR `#3157`）与 `delivery=on_settle` 后台投递提示沿用 2.6.6 动态适配契约。
+
 例如模型窗口 256,000，输出预留 32,768，硬输入限额 223,232，自动压缩线按宿主实时报告的 `autoCompactAt` 展示；其他绑定及关闭自动压缩的情况均以宿主实际值为准。

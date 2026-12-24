@@ -18,6 +18,8 @@
 
 ---
 
+**2.6.7（默认适配 PI-Desktop 0.25.2，仍向下兼容 `>=0.24.0`）：** `/v1/models` 在保留 `context_window` / `contextWindow` / `context_length` / `max_output_tokens` 的基础上补发 `max_model_len`（与 `context_window` 同源同值），对齐 `0.25.2`（PR `#3063`）本地 OpenAI-compatible 引擎的动态窗口探测；继续以原生 `autoCompactAt` 做五预算解耦、保留只读 `before_provider_request` 监听实现增量计费与前台缓存预热免疫，并沿用协作式 Steering 与 `delivery=on_settle` 后台投递提示（`0.25.1+` 宿主严禁轮询 `BashList`/`BashOutput`）。`engines.piDesktop` 保持 `>=0.24.0`；已有 `agy.exe 1.5.32` 的用户直接更新插件即可，无需重新下载运行时或重新登录。
+
 **2.6.6（适配 PI-Desktop 0.25.1 异步后台投递契约）：** `summarizeToolSignatures` 改为按宿主实际下发的工具列表动态生成 `pi-bridge_Bash` 契约提醒——在已移除 `TaskWait` 的 PI-Desktop `0.25.1+` 环境下提示通过 `delivery=on_settle` 自动投递收口且严禁轮询 `BashList`/`BashOutput`，同时向下兼容仍暴露 `TaskWait` 的 `0.24.0`–`0.25.0` 宿主。已有 `agy.exe 1.5.32` 的用户直接更新插件即可，无需重新下载运行时或重新登录。
 
 **2.6.5（打断重开/回滚状态隔离与运行时重启工具桥恢复）：** 统一 `detectBranchRevision` 判定并持久化 `interrupted` / `seenFullHistory` / `turnDeliveredOutput`，彻底修复打断并重开对话、历史回滚截断、分支修改与重新生成时仍残留旧会话状态或无 `prompt_cache_key` 哈希碰撞的问题（同时完整保留零输出/仅思考中断去重与正常多轮增量）；引入独立于 `clearAllBridges` 的 `bridgeToolsByKey` 缓存与受守卫保护的 bridge 重挂机制，修复运行时退出/重启或回环自愈后 MCP `tools/list` 返回 0 工具及 `tools/call` 找不到活跃 bridge 的竞态。已有 `agy.exe 1.5.32` 的用户直接更新插件即可，无需重新下载运行时或重新登录。
@@ -290,7 +292,7 @@ v2.3.4 新增默认启用、无正文的 `[acp-diag]` JSON 行诊断，仅记录
 网关在本地启动后，完全符合标准的 RESTful 协议：
 
 - **`GET /v1/models`**
-  返回当前支持的所有模型及元数据列表。包含上下文窗口大小（`context_window`）、最大输出 Token（`max_tokens`）、思考档位数组（`thinkingLevels`）以及协议标识（`thinkingProtocol: "adaptive"`）。
+  返回当前支持的所有模型及元数据列表。包含上下文窗口大小（`context_window` / `contextWindow` / `context_length` / `max_model_len` 同源同值，后者供 PI-Desktop `0.25.2` 本地引擎动态窗口探测）、最大输出 Token（`max_tokens` / `max_output_tokens`）、思考档位数组（`thinkingLevels`）以及协议标识（`thinkingProtocol: "adaptive"`）。
 - **`POST /v1/responses`**
   OpenAI Responses 流式端点，推荐在智能代理及长上下文工具交互场景使用。
 - **`POST /v1/chat/completions`**

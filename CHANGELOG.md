@@ -1,5 +1,14 @@
 # 变更记录
 
+## 2.6.7
+
+- **默认适配 PI-Desktop `0.25.2`（`engines.piDesktop` 仍为 `>=0.24.0`，向下兼容）**：
+  - **`/v1/models` 补发 `max_model_len`（`lib/core.js`）**：在保留 `context_window` / `contextWindow` / `context_length` / `max_output_tokens` 的基础上新增 `max_model_len`，与 `context_window` 同源同值，对齐 PI-Desktop `0.25.2`（PR `#3063`）本地 OpenAI-compatible 引擎的动态窗口探测，避免宿主把本地模型窗口回退为内置默认值；测试补充 `max_model_len === context_window` 断言。
+  - **五预算解耦与 `autoCompactAt` 原生兼容（PR `#3118`）**：`agent/budget-status-252.mjs` 文件名与核心行为不变，继续只读宿主原生 `ctx.getContextUsage().autoCompactAt`（自动跟随 128K–1M 默认 85% 等五预算压缩线）并以 `checkpointPlan` 作保守护栏，不猜测阈值、不改写会话或工具结果。
+  - **扩展增量计费与前台缓存预热免疫（PR `#3077` / `#2545`）**：扩展内 `before_provider_request` 监听保持只读、不返回修改后 payload——既在 `0.25.2` 扩展增量计费机制下保持零增量开销，又继续声明不透明前缀钩子以免疫前台缓存预热对有状态 ACP 会话的空闲重放。
+  - **协作式 Steering（PR `#3157`）与 `delivery=on_settle` 后台投递提示**：`/v1/models` 保持声明 `canSteer` / `supports_steering: true`；核对 `lib/bridge.js` 已无除 `hasTaskWait` 兼容分支外的过期 `TaskWait` 文案，`0.25.1+` / `0.25.2` 宿主下统一提示 `delivery=on_settle` 自动投递、严禁轮询 `BashList`/`BashOutput`，`0.24.0`–`0.25.0` 宿主自动回落兼容提示。
+  - 本轮仅做元数据与文档对齐，无行为性破坏改动；已安装 `agy.exe 1.5.32` 的用户直接更新插件即可，无需重新下载运行时或重新登录。
+
 ## 2.6.6
 
 - **适配 PI-Desktop `0.25.1+` 异步后台投递契约（`lib/bridge.js`）**：

@@ -891,9 +891,11 @@ async function main() {
         assert.ok(models.length >= 6, '应覆盖基础模型与思考档位变体');
         for (const model of models) {
           const expected = reportedContextWindow > 0 ? reportedContextWindow : (model.id.includes('120b') ? 131072 : 256000);
-          for (const key of ['context_window', 'contextWindow', 'context_length']) {
+          for (const key of ['context_window', 'contextWindow', 'context_length', 'max_model_len']) {
             assert.strictEqual(model[key], expected, `${model.id}.${key} 通告不一致`);
           }
+          // PI-Desktop 0.25.2（PR #3063）本地 OpenAI-compatible 引擎按 max_model_len 动态探测窗口
+          assert.strictEqual(model.max_model_len, model.context_window, `${model.id}.max_model_len 必须与 context_window 同源同值`);
           assert.strictEqual(model.limit.context, expected);
           assert.strictEqual(model.limit.input, expected);
           const expectedOutput = reportedMaxTokens > 0 ? reportedMaxTokens : 32768;
@@ -3152,8 +3154,8 @@ async function main() {
     }
   });
 
-  await suite('0.24.0 适配：manifest、display_name、Bash 10s 契约与 contextCards（单环无闪烁）', async () => {
-    assert.strictEqual(manifest.version, '2.6.6');
+  await suite('0.25.2 默认适配（向下兼容 0.24.0+）：manifest、display_name、Bash 10s 契约与 contextCards（单环无闪烁）', async () => {
+    assert.strictEqual(manifest.version, '2.6.7');
     assert.strictEqual(manifest.engines && manifest.engines.piDesktop, '>=0.24.0');
     assert.ok(manifest.permissions.includes('ui.contextCards'));
     assert.ok(!manifest.permissions.includes('renderer.extension'), 'v2.5.2 不再挂载输入框第二圆环，不应申请 renderer.extension 权限');
