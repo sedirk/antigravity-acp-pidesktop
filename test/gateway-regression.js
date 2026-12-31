@@ -43,7 +43,7 @@ async function main() {
   }
   try {
     await check('listen and health',async()=>{assert.equal(await gateway.listen([port]),port);const h=await (await fetch(`http://127.0.0.1:${port}/health`)).json(); assert.equal(h.port,port);assert.equal(gateway.status().port,port);});
-    await check('text plus tool does not replay or replace session',async()=>{plan.push({updates:[tool,text('final answer'),usage]});const r=await request('a');assert.equal(r.status,200);assert.equal(r.body.output[0].content[0].text,'final answer');assert.equal(serial,1);assert.equal(calls.filter(c=>c[0]==='session/prompt').length,1);assert.ok(logs.some(x=>x.includes('正文 12 字')));assert.equal(r.body.usage.usage_status,'watermark_terminal');assert.equal(r.body.usage.input_tokens,12345);assert.equal(r.body.usage.output_tokens,0);assert.equal(r.body.usage.total_tokens,12345);assert.equal(r.body.usage.context_used,12345);assert.equal(r.body.usage.context_size,1048576);});
+    await check('text plus tool does not replay or replace session',async()=>{plan.push({updates:[tool,text('final answer'),usage]});const r=await request('a');assert.equal(r.status,200);assert.equal(r.body.output[0].content[0].text,'final answer');assert.equal(serial,1);assert.equal(calls.filter(c=>c[0]==='session/prompt').length,1);assert.ok(logs.some(x=>x.includes('正文 12 字')));assert.equal(r.body.usage.usage_status,'unavailable');assert.equal(r.body.usage.input_tokens,undefined);assert.equal(r.body.usage.output_tokens,undefined);assert.equal(r.body.usage.total_tokens,undefined);assert.equal(r.body.usage.context_used,12345);assert.equal(r.body.usage.context_size,1048576);assert.equal(r.body.usage.acp_context.used,12345);});
     await check('same conversation retains context',async()=>{plan.push({updates:[text('next')]});const r=await request('a');assert.equal(serial,1);assert.equal(r.body.usage.usage_status,'unavailable');assert.equal(r.body.usage.input_tokens,undefined);assert.equal(r.body.usage.context_used,12345);});
     await check('different conversation cannot inherit usage',async()=>{plan.push({updates:[text('other')]});const r=await request('b');assert.equal(serial,2);assert.equal(r.body.usage.input_tokens,undefined);assert.notEqual(r.body.usage.context_used,12345);});
     await check('empty tool turn is nudged in the same session, then reported empty',async()=>{plan.push({updates:[tool]},{updates:[tool]},{updates:[tool]});const before=calls.length;const r=await request('a');const prompts=calls.slice(before).filter(c=>c[0]==='session/prompt');assert.equal(r.status,502);assert.equal(r.body.error.code,'EMPTY_RESPONSE');assert.equal(prompts.length,3,'one turn plus two same-session nudges');assert.equal(calls.slice(before).filter(c=>c[0]==='session/new').length,0,'must not switch session');assert.equal(calls.slice(before).filter(c=>c[0]==='session/close').length,0,'must not close the session');assert.ok(prompts.slice(1).every(p=>JSON.stringify(p[1].prompt).includes('没有输出正文')),'nudge text sent in same session');});
@@ -3575,11 +3575,12 @@ async function main() {
           }),
         }));
         const d3 = t3.find((e) => e.type === 'response.completed');
-        assert.equal(d3.data.response.usage.usage_status, 'watermark_terminal');
-        assert.equal(d3.data.response.usage.input_tokens, 14200);
-        assert.equal(d3.data.response.usage.output_tokens, 0);
-        assert.equal(d3.data.response.usage.total_tokens, 14200);
+        assert.equal(d3.data.response.usage.usage_status, 'unavailable');
+        assert.equal(d3.data.response.usage.input_tokens, undefined);
+        assert.equal(d3.data.response.usage.output_tokens, undefined);
+        assert.equal(d3.data.response.usage.total_tokens, undefined);
         assert.equal(d3.data.response.usage.context_used, 14200, '压缩后新会话应回落至真实低水位 14200');
+        assert.equal(d3.data.response.usage.acp_context.used, 14200);
         assert.equal(d3.data.response.output.find((o) => o.type === 'message').content[0].text, 'all done on fresh compacted session');
         assert.equal(d3.data.response.usage.input_tokens_details, undefined);
         assert.equal(d3.data.response.usage.output_tokens_details, undefined);
@@ -3723,11 +3724,12 @@ async function main() {
         const done2 = r2.find((e) => e.type === 'response.completed').data.response;
         assert.ok(closedSids.includes('task-sess-1'), '挂起 Task 期间父会话自身完成压缩后必须关闭旧膨胀会话 task-sess-1');
         assert.equal(sessSeq, 2, '必须切换到重建的清洁会话 task-sess-2');
-        assert.equal(done2.usage.usage_status, 'watermark_terminal');
-        assert.equal(done2.usage.input_tokens, 15800);
-        assert.equal(done2.usage.output_tokens, 0);
-        assert.equal(done2.usage.total_tokens, 15800);
+        assert.equal(done2.usage.usage_status, 'unavailable');
+        assert.equal(done2.usage.input_tokens, undefined);
+        assert.equal(done2.usage.output_tokens, undefined);
+        assert.equal(done2.usage.total_tokens, undefined);
         assert.equal(done2.usage.context_used, 15800, '水位必须从 890000 降至新会话真实 15800，根除连环压缩');
+        assert.equal(done2.usage.acp_context.used, 15800);
         const rebuiltPrompt = seenPrompts.find((x) => x.sid === 'task-sess-2');
         assert.ok(rebuiltPrompt.promptText.includes('SUBAGENT_AUDIT_REPORT_PAYLOAD'), '重建会话必须完整保留 Task 工具返回报告');
 
@@ -4098,11 +4100,12 @@ async function main() {
       };
       try {
         const r0 = await postResp([{ role: 'user', content: 'seed' }]);
-        assert.equal(r0.usage.usage_status, 'watermark_terminal');
-        assert.equal(r0.usage.input_tokens, 187300);
-        assert.equal(r0.usage.output_tokens, 0);
-        assert.equal(r0.usage.total_tokens, 187300);
+        assert.equal(r0.usage.usage_status, 'unavailable');
+        assert.equal(r0.usage.input_tokens, undefined);
+        assert.equal(r0.usage.output_tokens, undefined);
+        assert.equal(r0.usage.total_tokens, undefined);
         assert.equal(r0.usage.context_used, 187300);
+        assert.equal(r0.usage.acp_context.used, 187300);
 
         const hist = [
           { role: 'user', content: 'seed' },

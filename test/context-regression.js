@@ -317,10 +317,11 @@ test('bridged tool usage includes observed thought and arguments without rebilli
     assert.ok(first.usage.context_used>=256844);
     const call=first.output.find(x=>x.type==='function_call');assert.ok(call);
     const final=await send([user('read a fixture'),call,{type:'function_call_output',call_id:call.call_id,output:'fixture content'}]);
-    assert.equal(final.usage.usage_status,'watermark_terminal');
-    assert.equal(final.usage.input_tokens,25328);
-    assert.equal(final.usage.output_tokens,0);
-    assert.equal(final.usage.total_tokens,25328);
+    assert.equal(final.usage.usage_status,'unavailable');
+    assert.equal(final.usage.input_tokens,undefined);
+    assert.equal(final.usage.output_tokens,undefined);
+    assert.equal(final.usage.total_tokens,undefined);
+    assert.equal(final.usage.acp_context.used,25328);
     assert.equal(final.usage.observed_output_tokens,1,'final leg only counts its own visible output without rebilling or subtracting parked estimate');
     assert.equal(final.usage.acp_turn_usage.scope,'prompt_aggregate');
     assert.equal(final.usage.acp_turn_usage.outputTokens,1000,'cumulative official output stays unsubtracted in acp_turn_usage');
@@ -1107,8 +1108,8 @@ test('v2.4.1 compactionModel/compactionEffort config validation, routing, fallba
         assert.ok(uniqueClosed.has(`s241-${createdBefore + 1}`) && uniqueClosed.has(`s241-${createdBefore + 2}`), `both failed and salvaged ephemeral sessions must be closed for mode=${mode}`);
       }
 
-      // 2d. Post-compaction carryover terminal usage stays live so host native context ring never freezes/disappears
-      // (single-leg unsplit keeps exact measured input/output to avoid inflating trailingRatio; summarize side-channel stays unavailable)
+      // 2d. Post-compaction carryover isolates standard usage from host trailingRatio calibrator
+      // while keeping live ACP observation intact in acp_context / receipts / context card.
       const t1 = await postResp({
         model: 'gemini-4-neon',
         stream: false,
@@ -1124,10 +1125,10 @@ test('v2.4.1 compactionModel/compactionEffort config validation, routing, fallba
         prompt_cache_key: 'cal-iso',
         input: [user(checkpoint('COMPACTED_CHECKPOINT_V1')), user('post-compact turn 1')],
       });
-      assert.equal(t2PostCompact.usage.usage_status, 'measured', 'post-compaction unsplit terminal turn refreshes native ring via exact measured usage');
-      assert.equal(t2PostCompact.usage.input_tokens, 42000);
-      assert.equal(t2PostCompact.usage.output_tokens, 50);
-      assert.equal(t2PostCompact.usage.total_tokens, 42050);
+      assert.equal(t2PostCompact.usage.usage_status, 'unavailable', 'post-compaction carryover turn isolates host calibration');
+      assert.equal(t2PostCompact.usage.input_tokens, undefined);
+      assert.equal(t2PostCompact.usage.output_tokens, undefined);
+      assert.equal(t2PostCompact.usage.total_tokens, undefined);
       assert.equal(t2PostCompact.usage.acp_context.used, 42050, 'live ACP context observation remains intact');
 
       const t3PostCompactResumed = await postResp({
@@ -1141,10 +1142,10 @@ test('v2.4.1 compactionModel/compactionEffort config validation, routing, fallba
           user('post-compact turn 2 resumed'),
         ],
       });
-      assert.equal(t3PostCompactResumed.usage.usage_status, 'measured', 'subsequent resumed unsplit turns on carryover-injected session keep exact measured usage');
-      assert.equal(t3PostCompactResumed.usage.input_tokens, 42000);
-      assert.equal(t3PostCompactResumed.usage.output_tokens, 50);
-      assert.equal(t3PostCompactResumed.usage.total_tokens, 42050);
+      assert.equal(t3PostCompactResumed.usage.usage_status, 'unavailable', 'subsequent resumed turns on carryover-injected session stay isolated');
+      assert.equal(t3PostCompactResumed.usage.input_tokens, undefined);
+      assert.equal(t3PostCompactResumed.usage.output_tokens, undefined);
+      assert.equal(t3PostCompactResumed.usage.total_tokens, undefined);
       assert.equal(t3PostCompactResumed.usage.acp_context.used, 42050);
     } finally {
       await gw.close();

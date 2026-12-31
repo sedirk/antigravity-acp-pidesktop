@@ -4,7 +4,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
-const { createGateway, usageFor, normalizeTurnUsage, mergeTurnUsage } = require('../lib/server');
+const { createGateway, usageFor, normalizeTurnUsage, mergeTurnUsage, reconcileFoldedUsed } = require('../lib/server');
 let passed = 0, failed = 0;
 async function check(name, fn) {
   try { await fn(); passed++; console.log('PASS ' + name); }
@@ -17,16 +17,6 @@ function unavailable(usage) {
     assert.equal(usage[key], undefined, key + ' must be absent, not a fabricated zero or estimate');
   }
   assert.equal(usage.usage_status, 'unavailable');
-}
-function watermarkTerminal(usage, expected) {
-  assert.equal(usage.usage_status, 'watermark_terminal');
-  assert.equal(usage.estimated, false);
-  assert.equal(usage.input_tokens ?? usage.prompt_tokens, expected);
-  assert.equal(usage.output_tokens ?? usage.completion_tokens, 0);
-  assert.equal(usage.total_tokens, expected);
-  for (const key of ['prompt_tokens_details', 'input_tokens_details', 'completion_tokens_details', 'output_tokens_details']) {
-    assert.equal(usage[key], undefined, key + ' must be absent on watermark_terminal');
-  }
 }
 function frames(text) {
   return text.split(/\r?\n\r?\n/).map(frame => /^data: (.+)$/m.exec(frame)?.[1]).filter(x => x && x !== '[DONE]').map(JSON.parse);
@@ -122,12 +112,12 @@ async function fixture(api, { bridge = false, watermarks = [132000], terminal = 
     assert.equal(u.context_used, 132000); assert.equal(u.usage_status, 'measured');
   });
   await check('context occupancy and pending output are never standard input', () => {
-    const u = usageFor('prompt', 'answer', 'thought', { contextUsed: 100000, pendingDeltaTokens: 32000, estimateContext: 999999 });
+    const u = usageFor('prompt', 'answer', 'thought', { contextUsed: 100000, pendingDeltaTokens: 32000 });
     unavailable(u); assert.equal(u.context_used, 132000); assert.ok(u.observed_output_tokens > 0);
   });
   await check('park and cumulative terminal usage cannot be split or cache-scaled', () => {
     for (const terminal of [null, rawUsage(900000, 90000, 800000)]) {
-      const u = usageFor('', '', '', { usagePromptCount: 1, isBridgedTurn: true, parkedBatches: 3, contextUsed: 25328, legOutputTokens: 12.5, legThoughtTokens: 2.5, reportedOutputTokens: 80000, turnUsage: terminal });
+      const u = usageFor('', '', '', { usagePromptCount: 1, isBridgedTurn: true, parkedBatches: 3, contextUsed: 25328, legOutputTokens: 12.5, legThoughtTokens: 2.5, turnUsage: terminal });
       unavailable(u); assert.equal(u.observed_output_tokens, 16); assert.equal(u.context_used, 25328);
       if (terminal) assert.equal(u.acp_turn_usage.cachedReadTokens, 800000);
     }
@@ -151,9 +141,34 @@ async function fixture(api, { bridge = false, watermarks = [132000], terminal = 
     assert.equal(mergeTurnUsage(a, normalizeTurnUsage({ outputTokens: 10 })).inputTokens, undefined);
     unavailable(usageFor('', '', '', { ...measuredStats(rawUsage()), usagePromptCount: 2 }));
   });
-  await check('tool activity, mismatched watermark, cancellation and inconsistent totals fail closed', () => {
-    for (const extra of [{ usageHasTools: true }, { usageWatermark: 900000 }, { usageMultipleUpdates: true }, { task: { cancelled: true } }]) unavailable(usageFor('', '', '', { ...measuredStats(rawUsage()), ...extra }));
+  await check('tool activity, mismatched/folded watermark, carryover, diverged session, cancellation and inconsistent totals fail closed', () => {
+    for (const extra of [
+      { usageHasTools: true },
+      { usageWatermark: 900000 },
+      { usageWatermarkFolded: true },
+      { usageMultipleUpdates: true },
+      { hasInjectedCarryover: true },
+      { sessionContextDiverged: true },
+      { isSummarize: true },
+      { task: { cancelled: true } },
+    ]) unavailable(usageFor('', '', '', { ...measuredStats(rawUsage()), ...extra }));
     const raw = rawUsage(); raw.totalTokens++; unavailable(usageFor('', '', '', measuredStats(raw)));
+  });
+  await check('reconcileFoldedUsed unfolds clean multi-call folds and fails closed on unmatchable spikes', () => {
+    // Single-call updates pass through untouched
+    assert.deepEqual(reconcileFoldedUsed({ rawUsed: 9007199254740991, baseUsed: 20000, maxFoldCalls: 1, maxSize: 256000 }), { value: 9007199254740991, folded: false, anomaly: false });
+    // Genuine contraction passes through untouched
+    assert.deepEqual(reconcileFoldedUsed({ rawUsed: 25328, baseUsed: 256844, deltaUsed: 500, maxFoldCalls: 4, maxSize: 1048576 }), { value: 25328, folded: false, anomaly: false });
+    // Clean 3x multi-call fold unfolds cleanly without anomaly
+    const unfolded = reconcileFoldedUsed({ rawUsed: 150000, baseUsed: 48000, deltaUsed: 4000, maxFoldCalls: 4, maxSize: 1048576 });
+    assert.equal(unfolded.folded, true); assert.equal(unfolded.anomaly, false);
+    assert.ok(unfolded.value >= 50000 && unfolded.value <= 53000, 'unfolded value should stay near baseline+delta: ' + unfolded.value);
+    // Unmatchable multi-call spike fails closed (never accepts rawUsed)
+    const spike = reconcileFoldedUsed({ rawUsed: 400000, baseUsed: 20000, deltaUsed: 1000, maxFoldCalls: 2, maxSize: 1048576 });
+    assert.equal(spike.folded, true); assert.equal(spike.anomaly, true); assert.equal(spike.value, 21000);
+    // Unmatchable over-window spike with unknown baseline fails closed with null value
+    const overWindow = reconcileFoldedUsed({ rawUsed: 2000000, baseUsed: 0, deltaUsed: 0, maxFoldCalls: 2, maxSize: 256000 });
+    assert.equal(overWindow.folded, true); assert.equal(overWindow.anomaly, true); assert.equal(overWindow.value, null);
   });
   await check('explicit zero uncached input with positive cached input remains valid', () => {
     const u = usageFor('', '', '', measuredStats(rawUsage(80000, 32000, 80000))); assert.equal(u.prompt_tokens, 80000); assert.equal(u.prompt_tokens_details.cached_tokens, 80000);
@@ -185,23 +200,22 @@ async function fixture(api, { bridge = false, watermarks = [132000], terminal = 
     await check(`${api}: no-watermark terminal still uses complete unsplit counters`, async () => {
       const f = await fixture(api, { watermarks: [] }); assert.equal(f.responses[0].input_tokens ?? f.responses[0].prompt_tokens, 100000);
     });
-    await check(`${api}: missing terminal emits terminal watermark when attributable`, async () => {
-      const f = await fixture(api, { terminal: null }); watermarkTerminal(f.responses[0], 132000); assert.equal(f.responses[0].context_used, 132000);
+    await check(`${api}: missing terminal stays unavailable while preserving raw acp_context`, async () => {
+      const f = await fixture(api, { terminal: null }); unavailable(f.responses[0]); assert.equal(f.responses[0].context_used, 132000); assert.equal(f.responses[0].acp_context.used, 132000);
     });
-    await check(`${api}: duplicate watermark is harmless, genuine contraction is preserved`, async () => {
+    await check(`${api}: duplicate watermark is harmless, genuine contraction stays unavailable and preserves drop`, async () => {
       const duplicate = await fixture(api, { watermarks: [132000, 132000] }); assert.equal(duplicate.responses[0].usage_status, 'measured');
-      const drop = await fixture(api, { watermarks: [256844, 25328] }); watermarkTerminal(drop.responses[0], 25328); assert.equal(drop.responses[0].context_used, 25328); assert.equal(drop.sessions, 1);
+      const drop = await fixture(api, { watermarks: [256844, 25328] }); unavailable(drop.responses[0]); assert.equal(drop.responses[0].context_used, 25328); assert.equal(drop.responses[0].acp_context.used, 25328); assert.equal(drop.sessions, 1);
     });
-    await check(`${api}: native tools and multiple prompt nudges emit terminal watermark without masquerading as measured`, async () => {
-      const native = await fixture(api, { nativeTool: true }); watermarkTerminal(native.responses[0], 132000);
-      const nudge = await fixture(api, { nudge: true }); watermarkTerminal(nudge.responses[0], 132000); assert.equal(nudge.prompts, 2); assert.equal(nudge.responses[0].acp_turn_usage.prompt_count, 2);
+    await check(`${api}: native tools and multiple prompt nudges stay unavailable without masquerading as measured`, async () => {
+      const native = await fixture(api, { nativeTool: true }); unavailable(native.responses[0]); assert.equal(native.responses[0].acp_context.used, 132000);
+      const nudge = await fixture(api, { nudge: true }); unavailable(nudge.responses[0]); assert.equal(nudge.prompts, 2); assert.equal(nudge.responses[0].acp_turn_usage.prompt_count, 2); assert.equal(nudge.responses[0].acp_context.used, 132000);
     });
-    for (const late of [false, true]) await check(`${api}: multi-leg ${late ? 'late' : 'current'} watermarks and cumulative terminal`, async () => {
+    for (const late of [false, true]) await check(`${api}: multi-leg ${late ? 'late' : 'current'} watermarks and cumulative terminal stay unavailable`, async () => {
       const f = await fixture(api, { bridge: true, watermarks: [184000, 192000, 25328], terminal: rawUsage(900000, 90000, 800000), late, fragments: true });
       assert.equal(f.responses.length, 4); assert.equal(f.prompts, 1); assert.equal(f.sessions, 1);
-      for (const u of f.responses.slice(0, -1)) { unavailable(u); assert.ok(Number.isFinite(u.observed_output_tokens)); }
-      if (late) watermarkTerminal(f.responses.at(-1), 25328);
-      else unavailable(f.responses.at(-1));
+      for (const u of f.responses) { unavailable(u); assert.ok(Number.isFinite(u.observed_output_tokens)); }
+      if (late) { assert.equal(f.responses.at(-1).acp_context.used, 25328); assert.ok(f.responses.at(-1).context_used >= 25328 && f.responses.at(-1).context_used < 26000); }
       assert.equal(f.responses.at(-1).acp_turn_usage.cachedReadTokens, 800000);
       assert.equal(f.responses.at(-1).observed_output_tokens, 1);
     });
@@ -210,6 +224,71 @@ async function fixture(api, { bridge = false, watermarks = [132000], terminal = 
       for (const u of f.responses) unavailable(u);
     });
   }
+  await check('contextDiverged persists across turns after tool use, and folded spikes never pollute acp_context or observations', async () => {
+    const dir = fs.mkdtempSync(path.join(process.env.PI_SCRATCH_DIR || os.tmpdir(), 'usage-plan1-'));
+    let sessions = 0, turn = 0;
+    const cfg = { bind: '127.0.0.1', port: 0, source: path.join(dir, 'config.json'), defaultModel: 'test', bridgeTools: false, toolPolicy: 'all', highContextThrottleMs: 0, promptTimeoutMs: 10000, promptIdleTimeoutMs: 10000, maxSessions: 5 };
+    const acp = {
+      policyBySession: new Map(), start: async () => {}, discover: async () => {}, cwdFor: async () => dir,
+      resolveModel: x => x, status: () => ({ ready: true }), notify: () => {},
+      request: async (method, p) => {
+        if (method === 'session/new') return { sessionId: 'plan1-sid-' + (++sessions) };
+        if (method !== 'session/prompt') return {};
+        turn++;
+        const emit = update => acp.onNotification({ method: 'session/update', params: { sessionId: p.sessionId, update } });
+        if (turn === 1) {
+          // Early watermark BEFORE native tool_call: tool_call must invalidate finalLegAligned
+          // so terminal reconciliation updates context_used to unfolded legInputTotal (not frozen at 10000).
+          emit({ sessionUpdate: 'usage_update', used: 10000, size: 256000 });
+          emit({ sessionUpdate: 'tool_call', toolCallId: 't1', kind: 'read', title: 'read' });
+          emit({ sessionUpdate: 'tool_call', toolCallId: 't2', kind: 'read', title: 'read2' });
+          // Folded 3x spike (90000 vs baseline 10000) must be blocked from observations / acp_context
+          emit({ sessionUpdate: 'usage_update', used: 90000, size: 256000 });
+          emit({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'tool done' } });
+          return { stopReason: 'end_turn', usage: { inputTokens: 12000, cachedReadTokens: 30000, cachedWriteTokens: 0, outputTokens: 100, thoughtTokens: 0, totalTokens: 42100 } };
+        }
+        // Turn 2: pure-text single-leg on the SAME diverged session must stay unavailable (not measured)
+        emit({ sessionUpdate: 'usage_update', used: 45000, size: 256000 });
+        emit({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'follow up' } });
+        return { stopReason: 'end_turn', usage: { inputTokens: 10000, cachedReadTokens: 34000, cachedWriteTokens: 0, outputTokens: 1000, thoughtTokens: 0, totalTokens: 45000 } };
+      },
+    };
+    const gateway = createGateway({ acp, limiter: { run: fn => fn(), stats: () => ({}) }, getConfig: () => cfg, log: () => {} });
+    try {
+      const port = await gateway.listen([0]);
+      const postReq = async (input, key = 'diverged-k') => {
+        const r = await fetch(`http://127.0.0.1:${port}/v1/responses`, {
+          method: 'POST', headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ model: 'test', stream: false, prompt_cache_key: key, input }),
+        });
+        const receipt = r.headers.get('x-antigravity-acp-context-id');
+        const body = await r.json();
+        const obs = await fetch(`http://127.0.0.1:${port}/v1/antigravity/context/${receipt}`).then(x => x.json());
+        return { body, obs };
+      };
+      const r1 = await postReq([{ role: 'user', content: 'run native tools' }]);
+      unavailable(r1.body.usage);
+      // Folded spike (90000) must NOT overwrite the clean observation (10000)
+      assert.equal(r1.body.usage.acp_context.used, 10000);
+      assert.equal(r1.obs.observation.used, 10000);
+      // finalLegAligned was invalidated by tool_call + folded spike, so terminal reconciliation updated context_used past 10000
+      assert.ok(r1.body.usage.context_used > 10000 && r1.body.usage.context_used < 50000, 'terminal reconciliation must update context_used: ' + r1.body.usage.context_used);
+      const r2 = await postReq([
+        { role: 'user', content: 'run native tools' },
+        { role: 'assistant', content: 'tool done' },
+        { role: 'user', content: 'pure text follow up' },
+      ]);
+      assert.equal(sessions, 1, 'same ACP session resumed');
+      unavailable(r2.body.usage);
+      assert.equal(r2.body.usage.acp_context.used, 45000);
+      // A brand-new clean session still emits measured on a clean single-leg pure-text turn
+      const r3 = await postReq([{ role: 'user', content: 'fresh clean turn' }], 'clean-k');
+      assert.equal(sessions, 2);
+      assert.equal(r3.body.usage.usage_status, 'measured');
+      assert.equal(r3.body.usage.input_tokens, 44000);
+      assert.equal(r3.body.usage.output_tokens, 1000);
+    } finally { await gateway.close(); fs.rmSync(dir, { recursive: true, force: true }); }
+  });
   console.log(`Usage mapping: ${passed} passed, ${failed} failed`);
   if (failed) process.exitCode = 1;
 })().catch(error => { console.error(error); process.exitCode = 1; });

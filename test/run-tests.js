@@ -934,6 +934,7 @@ async function main() {
       projectTools: (t) => t,
       flatten: () => '',
       getConfig: () => ({}),
+      countTokens: serverLib.countTokens,
     });
     const tools1 = [{ name: 'Write' }, { name: 'Bash' }, { name: 'Read' }];
     const tools2 = [{ name: 'Read' }, { name: 'Write' }, { name: 'Bash' }];
@@ -1788,7 +1789,6 @@ async function main() {
     const freshMidUsage = serverLib.usageFor('init', '', '', {
       contextUsed: 0,
       pendingDeltaTokens: 13500,
-      estimateContext: 9000,
     });
     assert.strictEqual(freshMidUsage.usage_status, 'unavailable');
     assert.strictEqual(freshMidUsage.prompt_tokens, undefined);
@@ -3155,7 +3155,7 @@ async function main() {
   });
 
   await suite('0.25.2 默认适配（向下兼容 0.24.0+）：manifest、display_name、Bash 10s 契约与 contextCards（单环无闪烁）', async () => {
-    assert.strictEqual(manifest.version, '2.6.7');
+    assert.strictEqual(manifest.version, '2.6.8');
     assert.strictEqual(manifest.engines && manifest.engines.piDesktop, '>=0.24.0');
     assert.ok(manifest.permissions.includes('ui.contextCards'));
     assert.ok(!manifest.permissions.includes('renderer.extension'), 'v2.5.2 不再挂载输入框第二圆环，不应申请 renderer.extension 权限');
@@ -3268,36 +3268,42 @@ async function main() {
       assert.strictEqual(mainMod._internals.runtimeStatus({ skipDirBytes: true }).dirBytes, undefined);
       assert.strictEqual(typeof mainMod._internals.runtimeStatus().dirBytes, 'number');
 
-      // v2.5.2 方案 A: usageFor 终态实测水位标准 usage 下发契约
-      const wmTerm = serverLib.usageFor('hi', 'ok', '', { observation: { used: 42000, size: 1048576 }, usageHasTools: true }, { terminal: true });
-      assert.strictEqual(wmTerm.usage_status, 'watermark_terminal');
-      assert.strictEqual(wmTerm.estimated, false);
-      assert.strictEqual(wmTerm.prompt_tokens, 42000);
-      assert.strictEqual(wmTerm.completion_tokens, 0);
-      assert.strictEqual(wmTerm.total_tokens, 42000);
-      // 压缩跨代携带（hasInjectedCarryover）终态允许刷新标准 usage，避免宿主原生圆环冻结或消失
-      const wmCarryover = serverLib.usageFor('hi', 'ok', '', { observation: { used: 42000 }, hasInjectedCarryover: true }, { terminal: true });
-      assert.strictEqual(wmCarryover.usage_status, 'watermark_terminal');
-      assert.strictEqual(wmCarryover.prompt_tokens, 42000);
-      assert.strictEqual(wmCarryover.completion_tokens, 0);
-      assert.strictEqual(wmCarryover.total_tokens, 42000);
-      const measuredCarryover = serverLib.usageFor('hi', 'ok', '', {
+      // 方案一（v2.6.8）：下线 watermark_terminal 伪装标准 prompt_tokens，仅严格单腿纯文本且未跨代/未分叉输出 measured
+      const wmTerm = serverLib.usageFor('hi', 'ok', '', { observation: { used: 42000, size: 1048576 }, usageHasTools: true });
+      assert.strictEqual(wmTerm.usage_status, 'unavailable');
+      assert.strictEqual(wmTerm.prompt_tokens, undefined);
+      assert.strictEqual(wmTerm.completion_tokens, undefined);
+      assert.strictEqual(wmTerm.total_tokens, undefined);
+      const wmCarryover = serverLib.usageFor('hi', 'ok', '', { observation: { used: 42000 }, hasInjectedCarryover: true });
+      assert.strictEqual(wmCarryover.usage_status, 'unavailable');
+      assert.strictEqual(wmCarryover.prompt_tokens, undefined);
+      // 压缩跨代携带（hasInjectedCarryover）与已分叉会话（sessionContextDiverged）均阻断 measured，避免污染宿主 trailingRatio
+      const cleanMeasured = serverLib.usageFor('hi', 'ok', '', {
         usagePromptCount: 1,
-        hasInjectedCarryover: true,
         turnUsage: { inputTokens: 10000, cachedReadTokens: 30000, cachedWriteTokens: 0, outputTokens: 2000, thoughtTokens: 500, totalTokens: 42000 },
         usageWatermark: 42000,
-      }, { terminal: true });
-      assert.strictEqual(measuredCarryover.usage_status, 'measured');
-      assert.strictEqual(measuredCarryover.prompt_tokens, 40000);
-      assert.strictEqual(measuredCarryover.completion_tokens, 2000);
-      assert.strictEqual(measuredCarryover.total_tokens, 42000);
-      // 非终态 / 摘要旁路 / 取消 / 无可归属实测水位均保持 unavailable
-      assert.strictEqual(serverLib.usageFor('hi', 'ok', '', { observation: { used: 42000 }, hasInjectedCarryover: true }).usage_status, 'unavailable');
-      assert.strictEqual(serverLib.usageFor('hi', 'ok', '', { observation: { used: 42000 } }).usage_status, 'unavailable');
-      assert.strictEqual(serverLib.usageFor('hi', 'ok', '', { observation: { used: 42000 }, isSummarize: true }, { terminal: true }).usage_status, 'unavailable');
-      assert.strictEqual(serverLib.usageFor('hi', 'ok', '', { observation: { used: 42000 }, task: { cancelled: true } }, { terminal: true }).usage_status, 'unavailable');
-      assert.strictEqual(serverLib.usageFor('hi', 'ok', '', { observation: { used: null }, usageWatermark: 42000 }, { terminal: true }).usage_status, 'unavailable');
-      assert.strictEqual(serverLib.usageFor('hi', 'ok', '', { observation: { used: 0 }, usageWatermark: 42000 }, { terminal: true }).usage_status, 'unavailable');
+      });
+      assert.strictEqual(cleanMeasured.usage_status, 'measured');
+      assert.strictEqual(cleanMeasured.prompt_tokens, 40000);
+      assert.strictEqual(cleanMeasured.completion_tokens, 2000);
+      assert.strictEqual(cleanMeasured.total_tokens, 42000);
+      for (const blocked of [
+        { hasInjectedCarryover: true },
+        { sessionContextDiverged: true },
+        { usageWatermarkFolded: true },
+        { isSummarize: true },
+        { task: { cancelled: true } },
+      ]) {
+        const res = serverLib.usageFor('hi', 'ok', '', {
+          usagePromptCount: 1,
+          turnUsage: { inputTokens: 10000, cachedReadTokens: 30000, cachedWriteTokens: 0, outputTokens: 2000, thoughtTokens: 500, totalTokens: 42000 },
+          usageWatermark: 42000,
+          ...blocked,
+        });
+        assert.strictEqual(res.usage_status, 'unavailable');
+        assert.strictEqual(res.prompt_tokens, undefined);
+        assert.strictEqual(res.total_tokens, undefined);
+      }
     } finally {
       await realGw.close();
       mainMod._internals.setContextMeter(null);
@@ -3383,7 +3389,10 @@ async function main() {
       assert.strictEqual(incEv.response.status, 'incomplete');
       assert.deepStrictEqual(incEv.response.incomplete_details, { reason: 'max_output_tokens' });
       assert.strictEqual(incEv.response.output[0].status, 'incomplete');
-      assert.strictEqual(incEv.response.usage.input_tokens, 54321);
+      assert.strictEqual(incEv.response.usage.usage_status, 'unavailable');
+      assert.strictEqual(incEv.response.usage.input_tokens, undefined);
+      assert.strictEqual(incEv.response.usage.context_used, 54321);
+      assert.strictEqual(incEv.response.usage.acp_context.used, 54321);
 
       // 2) Bridged Chat stream: max_tokens -> finish_reason: 'length'
       nextStopReason = 'max_tokens';

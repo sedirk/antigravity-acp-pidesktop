@@ -1,9 +1,8 @@
-# 2.3.6：插件 usage 映射修复
+# 插件 usage 映射契约（v2.6.8 方案一校准隔离）
 
-**2.5.2 / 2.6.3 增补（方案 A 终态水位对齐 + 压缩后圆环保活）：** 当非挂起终态响应不满足 `measured` 严格单腿条件、但存在当前请求可严格归属且未触发 1.5.0 多拍折叠展开（`!usageWatermarkFolded`）的真实正整数 `usage_update.used`（且非压缩总结、未取消）时，标准 `usage` 以 `usage_status: "watermark_terminal"`、`estimated: false` 返回 `prompt_tokens/input_tokens = watermark`、`completion_tokens/output_tokens = 0`、`total_tokens = watermark`，使 PI-Desktop 底部原生圆环在多工具链及压缩跨代携带（`hasInjectedCarryover`）终态收尾后持续对齐真实上游水位；满足严格单腿条件的压缩后纯文本轮亦允许走 `measured`（避免强制用含输出的 `watermark` 拉高宿主 `trailingRatio`）。流式中间帧、工具挂起帧、折叠水位、无可靠水位、压缩总结旁路及取消腿仍严格保持 `usage_status: "unavailable"` 并省略标准计数字段。
+**2.6.8 方案一更新（彻底下线 `watermark_terminal`、恢复跨代/分叉校准隔离并修复折叠与终态漏检）：** 彻底停止在多工具链、跨代携带（`hasInjectedCarryover`）或上下文已分叉（`contextDiverged`）终态中把上游 `usage_update.used` 伪装写入标准 `usage.prompt_tokens / input_tokens`（此前 `v2.5.2 / v2.6.3` 的 `watermark_terminal` 方案会导致上游隐式内部工具/检查点与 `completion_tokens: 0` 反向污染 PI-Desktop 宿主本地 `trailingRatio` 校准器，使底部原生上下文圆环在多轮工具后严重失真）。现在**仅严格单腿纯文本且未跨代、未分叉**的干净会话输出 `usage_status: "measured"`；其余一切多工具链、挂起、流式中间帧、跨代携带、已分叉会话、多拍折叠、无可靠水位、压缩总结旁路及取消腿统一返回 `usage_status: "unavailable"` 并**省略全部标准计数字段**，让底部原生圆环纯粹走 PI 本地估算，而上游实测水位继续独立由 `acp_context`、回执、右上角会话上下文浮卡与 `/acp-context` 展示。同时修复非桥接 `finalLegAligned` 漏检，并将折叠展开统一为 fail-closed 的 `reconcileFoldedUsed()` 且前置到 `observations` 写入之前，阻止异常折叠尖峰污染浮卡与回执。
 
-**2.3.8 增补：** 两种 API 流式和非流式响应均可提供本次 HTTP 请求的 `x-antigravity-acp-context-id`。可归属的原始 `usage_update` 单独映射到 `usage.acp_context = {source:"acp.usage_update", used, size?}` 和回执；`used` 必须是非负安全整数（允许真实回落及 0），`size` 只取同一条通知里的正安全整数。无可靠水位则不返回此字段。它不是 `context_used`、不是请求输入，也不是整轮累计。如何在 PI 查询，见 [云端实测与原生压缩预算](NATIVE-CONTEXT.md)。
-
+**上游观测回执契约（自 2.3.8 沿用）：** 两种 API 流式和非流式响应均可提供本次 HTTP 请求的 `x-antigravity-acp-context-id`。可归属且非折叠尖峰的原始 `usage_update` 单独映射到 `usage.acp_context = {source:"acp.usage_update", used, size?}` 和回执；`used` 必须是非负安全整数（允许真实回落及 0），`size` 只取同一条通知里的正安全整数。无可靠水位或命中异常多拍折叠尖峰则不写入/不覆盖观测字段。它不是 `context_used`、不是请求输入，也不是整轮累计。如何在 PI 查询，见 [云端实测与原生压缩预算](NATIVE-CONTEXT.md)。
 ## 修复范围
 
 仅修改插件，不要求修改 PI-Desktop、更新宿主、开启 continuation 协议或更换模型绑定。基于已发布的 2.3.5 源码隔离修复，不包含另一个需要宿主配合的 managed-continuation 方案。
@@ -16,17 +15,16 @@
 
 Chat 与 Responses 使用同一映射规则：
 
-| 情况 | 标准 input / output / total / cache / reasoning | 诊断数据 |
+| 情况 | 标准 input / output / total / cache / reasoning | 诊断与观测数据 |
 | --- | --- | --- |
-| 完整、未拆分的单次 ACP prompt 终态，未观察到工具、挂起、多次不同水位或重试；若有水位必须与终态 total 一致 | `input = uncached input + cached read + cached write`，输出直接使用官方 output（已含 thought），total 必须与分项自洽 | `usage_status: measured` |
-| 非挂起终态未满足 `measured`，但有当前腿可严格归属且未折叠的真实正整数 `usage_update.used`（非总结/未取消，含压缩跨代携带） | `input = watermark`、`output = 0`、`total = watermark`（`estimated: false`，不伪造缓存/思考分项） | `usage_status: watermark_terminal` |
-| 工具挂起、流式中间帧、多拍折叠水位、无可靠水位、压缩总结旁路、取消或无法确认作用域 | **省略全部标准计数字段**，不是填 0；不把可见输出估计当官方计数 | `usage_status: unavailable` |
+| 完整、未拆分的单次 ACP prompt 纯文本终态，未观察到工具、挂起、多次不同水位、折叠尖峰、跨代携带（`hasInjectedCarryover`）或会话分叉（`sessionContextDiverged`）；若有水位必须与终态 total 一致 | `input = uncached input + cached read + cached write`，输出直接使用官方 output（已含 thought），total 必须与分项自洽 | `usage_status: measured` |
+| 其余一切情况：多工具链终态、工具挂起、流式中间帧、跨代携带、已分叉会话（工具执行或上游水位大幅回落后的同会话续轮）、多拍折叠水位、无可靠水位、压缩总结旁路、取消或无法确认作用域 | **省略全部标准计数字段**（不伪造 `watermark_terminal`、不填 0、不把可见输出估计当官方计数），由 PI 宿主独立走本地估算 | `usage_status: unavailable`（上游实测水位单独经 `acp_context` / 回执 / 浮卡展示） |
 
-- `context_used` / `context_size` 保留旧有上下文诊断口径；其中可能有桥接增量估算或累计值展开，不能当精确输入或计费量。原始水位见 `[acp-diag].rawUsed`。
+- `context_used` / `context_size` 仅用于网关内部节流、`[acp-diag]` 诊断与状态面板展示（不进入标准 `prompt_tokens`）；多拍折叠展开由单一 fail-closed 函数 `reconcileFoldedUsed()` 处理，无法匹配合法整数倍时拒绝采纳异常原始值，亦不写入 `observations` 观测回执。原始水位见 `[acp-diag].rawUsed`。
 - `observed_output_tokens` / `observed_reasoning_tokens` 仅是当前桥接步骤累计观察到的正文、思考及工具参数的本地估计；`output_estimated` 不会使它们变成官方计数。
 - `acp_turn_usage` 保存可用的官方 prompt 汇总及 `scope: prompt_aggregate`、`prompt_count`。多次催答对共同存在的计数字段求和，不再取最后一次输入。缺失、非法值与显式零分开处理；ACP 自身可能把未知 cache-write 折为零，因此不据此声称已确认零缓存写入。
-- 不减去估计输出来倒推 `used`，不缩放／伪造逐步缓存，不把整轮累计输出结算到最后一步。
-- 不改 upstream 水位回落、会话复用、工具参数／结果、取消、串行化、429 退避、节流设置和模型窗口通告。
+- 不减去估计输出来倒推 `used`，不缩放／伪造逐步缓存，不把整轮累计输出结算到最后一步，亦不再把上游占用水位冒充标准 `prompt_tokens` 喂给宿主校准器。
+- 不改 upstream 水位回落保留（回落后标记会话 `contextDiverged` 以隔离后续宿主校准）、会话复用、工具参数／结果、取消、串行化、429 退避、节流设置和模型窗口通告。
 - 修复 Chat 工具挂起时再次发送已流出的正文，避免同一段内容重复进入宿主历史；按桥接正文的实际已交付前缀推进游标，失败写入不推进；跨 HTTP 迟到正文保留到合法完整回填后优先补发。碎片流、并行／部分回填、无新正文直接结束和取消／steering 隔离均有回归。
 
 ### 现有宿主上的表现
@@ -64,6 +62,14 @@ node test/priority-tests.js
 node test/context-regression.js
 node test/latency-regression.js
 node test/usage-mapping.js
+node test/upstream-observations.js
+node test/context-meter.cjs
+node test/budget-status.mjs
+node test/cancelled-refill.js
+node test/gateway-idle-cancel.js
+node test/repro-responses-bridge.js
+node test/auth-cli.js
+node test/auth-panel.js
 ```
 
-新增用例覆盖完整／缺失／显式零／非法字段、input-cache-output-total 自洽、累计终态、催答、原生工具、碎片输出、重复／延迟水位、真实回落、并行／部分回填，以及两种 API 的跨 HTTP 迟到正文保真、Chat 正文去重。六组共 183 项回归（150 项既有 + 33 项 usage／续流），另检查 18 个 JS 文件与 1 个面板脚本。旧测试将“水位就是输入”等错误预期改为诊断字段与标准字段缺失断言，保留其他功能验证。
+回归用例完整覆盖：完整／缺失／显式零／非法字段、input-cache-output-total 自洽、累计终态、催答、原生与桥接工具、`watermark_terminal` 下线、`hasInjectedCarryover` 与持久化 `contextDiverged` 校准隔离、`reconcileFoldedUsed()` fail-closed 与观测防污染、非桥接 `finalLegAligned` 重置、碎片输出、重复／延迟水位、真实回落、并行／部分回填、上游回执与浮卡过期状态机，以及两种 API 的跨 HTTP 迟到正文保真与 Chat 正文去重。

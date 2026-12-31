@@ -4,8 +4,8 @@
 
 | 数据 | 来源 | 用途 |
 |---|---|---|
-| 单次请求的 input / output / cache / reasoning | 可确认属于一个未拆分请求的上游正式用量 | 标准 OpenAI usage；由 PI 自己记账/校准。工具链只提供整轮总账等无法归属时不补造分项。 |
-| 本 HTTP 步最近的原始占用 / 可选窗口 | ACP `usage_update.used` / `size` | 仅观测，可以回落、可以明确为 0；不包括重发推测增量。未知不是 0。不是计费量，也不意味着 PI 能安全使用上游整个窗口。 |
+| 单次请求的 input / output / cache / reasoning | 仅严格单腿纯文本且未跨代、未分叉会话的上游正式用量（`usage_status: measured`） | 标准 OpenAI usage；由 PI 自己记账/校准。多工具链、压缩跨代携带或已分叉会话统一返回 `unavailable` 并省略标准字段（不再写入 `watermark_terminal`），防止污染宿主本地校准器。 |
+| 本 HTTP 步最近的原始占用 / 可选窗口 | ACP 原始非折叠 `usage_update.used` / `size` | 仅观测（独立经 `acp_context`、回执、右上角浮卡与 `/acp-context` 展示），可以回落、可以明确为 0；拦截多拍折叠异常尖峰，不包括重发推测增量。未知不是 0。不是计费量，也不意味着 PI 能安全使用上游整个窗口。 |
 | PI 输入估算 / 硬限额 | PI 运行时计算，包括历史、系统提示和声明的工具，预留输出空间 | PI 判断压缩的口径；不等于 ACP 水位。只读，不改变阈值和故障保护。 |
 
 网关给本次模型 HTTP 响应加 `x-antigravity-acp-context-id`。PI 扩展仅向本机已确认的同一网关读这个短期回执，不带鉴权头、cookie、提示词或对话内容，不跟随重定向；不保存回执或读数到会话文件。上游未报告则显示未知；本地桥接的估算、`acp_turn_usage` 合计不能冒充原始水位。标准 usage 与诊断字段分开，详见 [USAGE-MAPPING](USAGE-MAPPING.md)。

@@ -1,5 +1,15 @@
 # 变更记录
 
+## 2.6.8
+
+- **方案一修复 PI-Desktop 上下文圆环失真（`lib/server.js` + `lib/session-store.js` + `lib/bridge-turn.js`）**：
+  - **下线 `watermark_terminal` 标准字段回写**：彻底停止在多工具链、压缩跨代携带（`hasInjectedCarryover`）及上下文已分叉（`contextDiverged`）终态中把上游 `usage_update.used` 伪装写入标准 `usage.prompt_tokens / input_tokens`（此前 `completion_tokens: 0` 与双端上下文分叉会反向污染 PI-Desktop 宿主本地 `trailingRatio` 校准器，导致底部原生圆环越跑越偏）。现在仅严格单腿纯文本且未跨代、未分叉的干净会话输出 `usage_status: "measured"`；其余一切多工具链、挂起、跨代、分叉与异常状态统一返回 `usage_status: "unavailable"` 并省略全部标准计数字段，让底部原生圆环纯走 PI 本地估算；上游 ACP 实测水位继续独立由 `acp_context`、回执、右上角会话上下文浮卡与 `/acp-context` 展示。
+  - **持久化 `contextDiverged` 跨轮校准隔离**：在 `lib/session-store.js` 中持久化 `contextDiverged` 标志（并在 `resetSessionContext`、新建干净会话或会话失效重建时清零），凡经历过原生/桥接工具执行或上游水位大幅回落（内部摘要/切窗）的同一会话，其后续续轮也持续隔离宿主本地校准器，防止后续单腿纯文本将已分叉的上游计数重新灌入宿主。
+  - **修复非桥接 `finalLegAligned` 漏检与 `reconcileFoldedUsed()` fail-closed 防污染**：在非桥接 `tool_call` / `tool_call_update` 事件路径同步重置 `finalLegAligned` 与 `currentStepHasOfficialUsage`，避免早期水位锁死终态对齐；将两套重复的折叠展开实现合并为单一 fail-closed 纯函数 `reconcileFoldedUsed()` 并前置到 `observations` 写入之前，无法匹配合法整数倍的异常折叠/超窗尖峰不再污染 `acp_context`、回执或会话浮卡。
+- **清理上下文管理历史债（`lib/server.js` + `lib/bridge-turn.js` + `main.js` + 文档与回归测试）**：
+  - 删除不再使用的死字段 `reportedOutputTokens` / `reportedThoughtTokens`、`bridge-turn.js` 中重复的终态 token 估算兜底与 `main.js` 中重复的观测过期时间计算；同步更新 `docs/USAGE-MAPPING.md`、`docs/CONTEXT-METER.md`、`docs/NATIVE-CONTEXT.md`、`docs/CONTEXT-AND-RISK.md`、`README.md` 及全量回归测试套件（补齐 `reconcileFoldedUsed` fail-closed、观测防污染、`contextDiverged` 持久化隔离与非桥接 `finalLegAligned` 回归用例）。
+  - 已安装 `agy.exe 1.5.32` 的用户直接更新插件即可，无需重新下载运行时或重新登录。
+
 ## 2.6.7
 
 - **默认适配 PI-Desktop `0.25.2`（`engines.piDesktop` 仍为 `>=0.24.0`，向下兼容）**：

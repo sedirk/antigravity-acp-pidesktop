@@ -2,7 +2,7 @@
 
 ## 本轮核验结论
 
-当前默认通告 256K（GPT-OSS 128K）。历史 `256844 → 25328` 已确认为上游内部摘要；下文保留 v2.3.3 / v2.3.4 上下文与诊断核验记录。
+当前默认通告 256K（GPT-OSS 128K）。历史 `256844 → 25328` 已确认为上游内部摘要；当前版本（`v2.6.8`）已按方案一彻底下线 `watermark_terminal` 并清理上下文管理历史债，下文保留 v2.3.3 / v2.3.4 核验归档记录。
 
 | 原始诉求 | 本轮结论与证据层级 |
 | --- | --- |
@@ -24,7 +24,7 @@
 | 即插即用、不补丁宿主 | 本轮仅改插件仓库，离线回归无需宿主补丁；安装兼容性和实时效果不由离线通过自动证明。 |
 | 端点设置与移除黄色升级说明 | 已有端点推荐和旧绑定刷新步骤；指定旧升级说明已移至文档。本轮修正夸大的窗口/无损表述，并补 `minimal` / `xhigh` 选项。 |
 | 精简子 Agent 规则 | 推荐一句：子任务独立且确有收益时再委派，等待期间并行推进其他工作并复用交付，仅在死锁、合理超时或目标失效时终止。此建议不自动改写用户全局 AGENTS.md。 |
-| 风险研究与重新发布 | 风险边界见下文；v2.3.3 结论保留归档，当前版本为 v2.5.2（最低宿主 PI-Desktop ≥0.24.0），不覆盖旧发行版。构建和发布结果以 Release 资产为准。 |
+| 风险研究与重新发布 | 风险边界见下文；v2.3.3 结论保留归档，当前版本为 v2.6.8（最低宿主 PI-Desktop ≥0.24.0），不覆盖旧发行版。构建和发布结果以 Release 资产为准。 |
 
 ## 有界保护，不承诺无限无损
 
@@ -44,9 +44,9 @@
 1. `usage_update.used/size` 是上下文占用/容量，不是账号的 5 小时或每周余额。`PromptResponse.usage` 则含输出、思考及缓存等明细；两者不能直接混加。
 2. 宿主自动压缩由 PI-Desktop 按扣除输出预留、安全余量后的可用预算 90% 触发；上游另有独立的摘要机制。
 3. `reportedContextWindow=0` 默认通告 256K（GPT-OSS 128K），`reportedMaxTokens=0` 默认通告 `32768`（避免宿主按 64K 扣减输出预留导致过早压缩，且不截断 ACP 实际输出）；非零值为自定义通告，不改变上游预算。已有模型需在宿主模型列表中重新获取并保存设置。
-4. 插件保留官方回落，不强行钳值（单调夹紧）或据此重建会话。历史 `256844 → 25328` 回落已确认对应一次 256K 预算触发的上游内部摘要；v2.3.4 通过 `[acp-diag]` 分别记录原始字段与桥接处理值以支持排查。
-5. 没有最终官方输出统计时，按实际收到的正文、工具参数和思考文本估算，并标记 `output_estimated: true`。官方累计输出到达后只上报未计入的余额，避免 park 与 finish 重复累计。估算先行时无法追溯撤回宿主已记下的高估值。
-6. 官方 `thoughtTokens=0` 且没有思考文本时，插件不能杜撰推理量。收到思考文本时可估算，但不是隐藏推理的真实计费。`estimated:false` 主要标识上下文取得官方依据，不应解释成全部分项均精确。
+4. 插件保留官方真实回落（不强行单调夹紧或据此重建会话），但会在大幅回落后标记会话 `contextDiverged` 以隔离后续宿主本地校准；多拍折叠异常尖峰由单一 fail-closed 函数 `reconcileFoldedUsed()` 拦截且前置在 `observations` 写入之前，避免异常累计值污染诊断水位与浮卡。历史 `256844 → 25328` 回落已确认对应一次 256K 预算触发的上游内部摘要；v2.3.4 起通过 `[acp-diag]` 分别记录原始字段与桥接处理值以支持排查。
+5. 多工具链、压缩跨代携带及已分叉会话均按方案一输出 `usage_status: "unavailable"` 并省略标准计数字段；`observed_output_tokens` / `observed_reasoning_tokens` 仅作当前步可见输出与工具参数的诊断估计（标记 `output_estimated: true`），不再跨步做累计扣减，也不伪造标准输出计数。
+6. 官方 `thoughtTokens=0` 且没有思考文本时，插件不能杜撰推理量。仅当满足严格单腿纯文本 `measured` 条件时才设置 `estimated: false` 并下发标准计数字段。
 
 ## `[acp-diag]` 延迟与上下文数字诊断
 
@@ -78,8 +78,17 @@ node test/gateway-regression.js
 node test/priority-tests.js
 node test/context-regression.js
 node test/latency-regression.js
+node test/usage-mapping.js
+node test/upstream-observations.js
+node test/context-meter.cjs
+node test/budget-status.mjs
+node test/cancelled-refill.js
+node test/gateway-idle-cancel.js
+node test/repro-responses-bridge.js
+node test/auth-cli.js
+node test/auth-panel.js
 ```
 
-2.3.6 的六组离线/模拟回归为 183 项（50 核心 + 58 网关 + 11 优先级 + 19 上下文 + 12 延迟诊断 + 33 usage／续流），另检查 18 个 JS 文件及 1 个面板脚本。保留默认通告、128K 例外、自定义覆盖与各模型变体验证；测试不调用官方模型。usage 修复和同条件对照见 [USAGE-MAPPING.md](USAGE-MAPPING.md)。
+上述 14 组离线/模拟回归覆盖协议、网关、优先级、上下文保真、延迟诊断、方案一 usage 映射、上游观测回执、浮卡状态机、取消与空闲保护及认证流程；保留默认 256K 通告、128K 例外、自定义覆盖与各模型变体验证，测试不调用官方模型。完整 usage 映射口径见 [USAGE-MAPPING.md](USAGE-MAPPING.md)。
 
 安装后还需：连续两次真实压缩，核对原始任务、两份近期子 Agent 报告、工具因果配对、步骤用量与高上下文真实负载延迟表现；再次出现用量回落或卡顿时，结合 `[acp-diag]` 收集最小脱敏数字证据。仅有截图而未核对内容的历史现象，不标为已解决。

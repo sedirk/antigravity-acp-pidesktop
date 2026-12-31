@@ -18,7 +18,6 @@ const { AcpRuntime, createLimiter, killTree, isLegacyRuntimeBin } = require('./l
 const { createGateway } = require('./lib/server');
 const { meterService } = require('./lib/meter-service');
 const { onMeterChange, validId } = require('./lib/meter-store');
-const { DEFAULT_TTL_MS } = require('./lib/observations');
 
 const SERVICE_ID = 'antigravity-acp-gateway';
 const COMMANDS = {
@@ -1308,13 +1307,12 @@ function onContextCardItems(input) {
     ? contextMeter.peekSession(input.sessionId)
     : null;
   if (sample) {
-    const now = Date.now();
     const expired = zh ? ' · 已过期' : ' · Expired';
     const lastSample = zh ? '上次采样' : 'Last sample';
     if (sample.budget) {
       const { tokens, limit, autoCompactAt } = sample.budget;
       const pct = Math.round((100 * tokens) / limit);
-      const stale = sample.budgetStale || sample.sampledAt + DEFAULT_TTL_MS <= now;
+      const stale = Boolean(sample.budgetStale);
       const c = sample.compaction;
       const comparison = Number.isSafeInteger(c?.before) && Number.isSafeInteger(c.after)
         ? `${zh ? 'PI 压缩' : 'PI compaction'} ${formatCardCount(c.before, zh)} → ${formatCardCount(c.after, zh)} (${sampleTime(c.sampledAt, zh)})`
@@ -1341,7 +1339,7 @@ function onContextCardItems(input) {
     }
     if (sample.upstream) {
       const { used, size } = sample.upstream;
-      const stale = sample.upstreamStale || (sample.upstreamExpiresAt ?? sample.expiresAt) <= now;
+      const stale = Boolean(sample.upstreamStale);
       const at = sampleTime(sample.upstreamSampledAt ?? sample.sampledAt, zh);
       const ratioText = size
         ? `${formatCardCount(used, zh)} / ${formatCardCount(size, zh)} tokens`

@@ -18,6 +18,8 @@
 
 ---
 
+**2.6.8（方案一修复上下文圆环失真 + 清理上下文管理历史债）：** 彻底下线此前在多工具链与压缩跨代终态把上游 `usage_update.used` 伪装为标准 `prompt_tokens` 的 `watermark_terminal` 分支，恢复 `hasInjectedCarryover` 门控并持久化 `contextDiverged`（工具调用或上游水位大幅回落后的同会话续轮持续隔离宿主校准），使 PI-Desktop 底部原生圆环纯粹采用宿主本地估算而不再因 `completion_tokens: 0` 或双端上下文分叉被反向污染，同时上游实测水位继续独立由右上角会话上下文浮卡与 `/acp-context` 展示；修复非桥接多工具 `finalLegAligned` 漏检，将重复的折叠展开逻辑统一为 fail-closed 的 `reconcileFoldedUsed()` 并前置到 `observations` 写入之前防止折叠尖峰污染浮卡；清理 `reportedOutputTokens`/`reportedThoughtTokens` 死字段、`bridge-turn.js` 重复 token 估算兜底及 `main.js` 重复过期计算。已有 `agy.exe 1.5.32` 的用户直接更新插件即可，无需重新下载运行时或重新登录。
+
 **2.6.7（默认适配 PI-Desktop 0.25.2，仍向下兼容 `>=0.24.0`）：** `/v1/models` 在保留 `context_window` / `contextWindow` / `context_length` / `max_output_tokens` 的基础上补发 `max_model_len`（与 `context_window` 同源同值），对齐 `0.25.2`（PR `#3063`）本地 OpenAI-compatible 引擎的动态窗口探测；继续以原生 `autoCompactAt` 做五预算解耦、保留只读 `before_provider_request` 监听实现增量计费与前台缓存预热免疫，并沿用协作式 Steering 与 `delivery=on_settle` 后台投递提示（`0.25.1+` 宿主严禁轮询 `BashList`/`BashOutput`）。`engines.piDesktop` 保持 `>=0.24.0`；已有 `agy.exe 1.5.32` 的用户直接更新插件即可，无需重新下载运行时或重新登录。
 
 **2.6.6（适配 PI-Desktop 0.25.1 异步后台投递契约）：** `summarizeToolSignatures` 改为按宿主实际下发的工具列表动态生成 `pi-bridge_Bash` 契约提醒——在已移除 `TaskWait` 的 PI-Desktop `0.25.1+` 环境下提示通过 `delivery=on_settle` 自动投递收口且严禁轮询 `BashList`/`BashOutput`，同时向下兼容仍暴露 `TaskWait` 的 `0.24.0`–`0.25.0` 宿主。已有 `agy.exe 1.5.32` 的用户直接更新插件即可，无需重新下载运行时或重新登录。
@@ -26,7 +28,7 @@
 
 **2.6.4（空会话续推、丢字/附件与旧图回流修复）：** 延迟提交新会话状态并在首轮零进展失败或取消（含 429 冷却断连、空闲超时取消）时全路径清理空会话，根治下一轮误收 `请继续完成上一条请求...` 导致上下文丢失；修复 429 / 安全过滤重试丢原文与 `text/plain` 文本附件、历史 `<no_output_recovery>` 标签污染后续新提问、`previous_response_id` 桥接增量拆分图文丢正文、压缩/分支摘要前旧图片与文档回流，以及非桥接同会话并发排队复用已关闭 SID 或重复灌图的问题。已有 `agy.exe 1.5.32` 的用户直接更新插件即可，无需重新下载运行时或重新登录。
 
-**2.6.3（压缩后原生圆环保活）：** 解除压缩跨代携带（`hasInjectedCarryover`）对终态标准 `usage` 的阻断，使压缩续聊后的单腿纯文本（`measured`）与多工具链终态（`watermark_terminal`）都能持续刷新 PI-Desktop 底部原生上下文圆环，不再出现压缩后圆环冻结或消失；继续保持压缩总结旁路、取消、多拍折叠水位、流式中间帧与工具挂起腿的 `unavailable` 隔离。已有 `agy.exe 1.5.32` 的用户直接更新插件即可，无需重新下载运行时或重新登录。
+**2.6.3（历史条目，标准字段回写已于 2.6.8 按方案一回退）：** 曾尝试解除 `hasInjectedCarryover` 阻断并借 `watermark_terminal` 刷新底部圆环；实测该做法会在多工具链与跨代场景下反向污染宿主本地 `trailingRatio` 校准器，现已在 `2.6.8` 彻底下线并回归 `unavailable` 隔离 + 独立浮卡/`/acp-context` 展示。
 
 **2.6.2（登录修复）：** 修复 `proxyLib.applyToEnv is not a function` 导致的认证检测、登录、退出和配额查询失败。已有 `agy.exe 1.5.32` 的用户只需更新插件，无需重新下载运行时或清理凭据。
 
@@ -155,7 +157,7 @@ flowchart TD
 
 > [!NOTE]
 > **PI-Desktop `0.24.0+` 原生适配说明**：
-> - `v2.6.5` 要求 **PI-Desktop `>=0.24.0`**，不需要宿主补丁。沿用 `contextRequestId` 请求配对与 `getContextUsage().autoCompactAt` 自动压缩线（`#2451`）；`refreshContextCard` 仅在宿主提供时使用。
+> - `v2.6.8` 默认适配 **PI-Desktop `0.25.2`** 并向下兼容 **`>=0.24.0`**，不需要宿主补丁。沿用 `contextRequestId` 请求配对与 `getContextUsage().autoCompactAt` 自动压缩线（`#2451`）；`refreshContextCard` 仅在宿主提供时使用。
 > - 输入框右下角仅保留 PI-Desktop 原生单圆环；启用 `ui.contextCards` 与 `agent.extension` 权限后，对话右上角的**原生会话上下文卡片**会自动按当前会话展示网关状态、PI 输入预算估算 / 自动压缩线与 ACP 上游实测水位，也可随时运行 `/acp-context` 查看。
 > - 扩展内保留的 `before_provider_request` 只读监听会自动向 `0.24.0` 前台缓存预热（`#2545`）标记不透明前缀钩子，防止有状态 ACP 会话在空闲时被误重放额外轮次。
 
@@ -342,11 +344,16 @@ node test/context-regression.js
 # 微节流默认值/显式配置保留及 [acp-diag] 诊断口径回归
 node test/latency-regression.js
 
-# Usage 作用域、缺失计数、上下文计量归属与断连/重试自愈回归
+# Usage 作用域、方案一校准隔离、上游观测回执、上下文计量归属与断连/重试自愈回归
 node test/usage-mapping.js
+node test/upstream-observations.js
 node test/cancelled-refill.js
+node test/gateway-idle-cancel.js
+node test/repro-responses-bridge.js
 node test/context-meter.cjs
 node --test test/budget-status.mjs
+node test/auth-cli.js
+node test/auth-panel.js
 ```
 
 ---
